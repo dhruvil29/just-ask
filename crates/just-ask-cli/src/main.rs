@@ -13,8 +13,10 @@ use just_ask_os::native::probe_host_permissions;
 use just_ask_os::native_backend::NativeOsBackend;
 use just_ask_os::sim::SimDesktop;
 use just_ask_telemetry::report::{DiagnosticFacts, build_diagnostic_report};
+use just_ask_voice::kws::{KwsEvent, detect_kws, strip_wake_phrase};
 use just_ask_voice::languages::SUPPORTED_LANGUAGES;
 use just_ask_voice::live_asr::{LocalAsrClient, read_wav_file};
+use just_ask_voice::mic::{LiveMicStream, detect_linux_mic_backend, transcribe_captured_utterance};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -27,6 +29,7 @@ fn main() {
         "providers" => cmd_providers(),
         "bench" => cmd_bench(),
         "run" => cmd_run(&args[1..]),
+        "voice" => cmd_voice(&args[1..]),
         "mcp" => cmd_mcp(),
         _ => print_help(),
     }
@@ -39,7 +42,14 @@ fn print_help() {
          USAGE:\n\
            just-ask setup                 Run 1-time hardware profiling & setup wizard\n\
            just-ask doctor                Check OS permissions, GPU tier, and self-heal hints\n\
-           just-ask run [opts] <text>     Execute a voice or text command\n\
+           just-ask voice [opts]          Start always-on hands-free live voice daemon\n\
+             --mode <drive|background|guide|dry-run>  (default: drive)\n\
+             --lang <auto|en|hi|gu|pa|...>            (default: auto)\n\
+             --asr-url <http://127.0.0.1:8178/transcribe>\n\
+             --provider <ollama:qwen2.5-vl:7b|...>\n\
+             --wake-word                              Require 'Just Ask' / 'Suno' wake phrase\n\
+             --sim                                    Run against SimDesktop instead of live OS\n\
+           just-ask run [opts] <text>     Execute a single voice or text command\n\
              --mode <drive|background|guide|dry-run>\n\
              --live                       Use real NativeOsBackend (default: safe SimDesktop)\n\
              --browser                    Use simulated browser fixture\n\
@@ -263,5 +273,141 @@ fn cmd_mcp() {
         let resp = handle_mcp_request(&mut engine, &line);
         let _ = writeln!(stdout, "{resp}");
         let _ = stdout.flush();
+    }
+}
+
+fn cmd_voice(args: &[String]) {
+    let mut mode = ExecutionMode::Drive;
+    let mut lang = "auto".to_string();
+    let mut asr_url = "http://127.0.0.1:8178/transcribe".to_string();
+    let mut provider_spec: Option<String> = None;
+    let mut require_wake_word = false;
+    let mut sim_mode = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--mode" if i + 1 < args.len() => {
+                mode = match args[i + 1].as_str() {
+                    "background" => ExecutionMode::Background,
+                    "guide" => ExecutionMode::Guide,
+                    "dry-run" => ExecutionMode::DryRun,
+                    _ => ExecutionMode::Drive,
+                };
+                i += 2;
+            }
+            "--lang" if i + 1 < args.len() => {
+                lang = args[i + 1].clone();
+                i += 2;
+            }
+            "--asr-url" if i + 1 < args.len() => {
+                asr_url = args[i + 1].clone();
+                i += 2;
+            }
+            "--provider" if i + 1 < args.len() => {
+                provider_spec = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--wake-word" => {
+                require_wake_word = true;
+                i += 1;
+            }
+            "--sim" => {
+                sim_mode = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let Some(mic_backend) = detect_linux_mic_backend() else {
+        eprintln!("No Linux microphone recorder found (pw-record, parec, or arecord).");
+        eprintln!("Install one with: sudo apt install pipewire-audio-client-libraries pulseaudio-utils alsa-utils");
+        std::process::exit(1);
+    };
+
+    let asr = LocalAsrClient::new(&asr_url, &lang).unwrap_or_else(|e| {
+        eprintln!("ASR configuration error: {e}");
+        std::process::exit(1);
+    });
+
+    println!("=== Just Ask Live Voice Daemon ===");
+    println!("Mic Backend:  {}", mic_backend.as_str());
+    println!("Local ASR:    {asr_url} (lang={lang}, 100% loopback private)");
+    println!("Mode:         {} | Wake-word required: {}", mode.as_str(), require_wake_word);
+    println!("Kill Words:   stop, ruko, bandh karo, thambo, रुको, બંધ કરો, ਰੁਕੋ");
+    println!("Listening... Speak in English, Hindi, Gujarati, Punjabi, or any language! (Ctrl+C to exit)");
+
+    let mut mic = LiveMicStream::start(mic_backend).unwrap_or_else(|e| {
+        eprintln!("Mic start error: {e}");
+        std::process::exit(1);
+    });
+
+    if sim_mode {
+        let mut engine = JustAskEngine::new(SimDesktop::directory_fixture(Platform::current()), mode);
+        attach_provider(&mut engine, provider_spec.as_deref());
+        run_voice_loop(&mut mic, &asr, &mut engine, require_wake_word);
+    } else {
+        let mut engine = JustAskEngine::new(NativeOsBackend::new(), mode);
+        attach_provider(&mut engine, provider_spec.as_deref());
+        run_voice_loop(&mut mic, &asr, &mut engine, require_wake_word);
+    }
+}
+
+fn run_voice_loop<B: OsBackend>(
+    mic: &mut LiveMicStream,
+    asr: &LocalAsrClient,
+    engine: &mut JustAskEngine<B>,
+    require_wake_word: bool,
+) {
+    loop {
+        match mic.read_next_utterance(15) {
+            Ok((wav, ep_ms)) => {
+                match transcribe_captured_utterance(asr, &wav) {
+                    Ok(tr) => {
+                        let text = tr.text.trim();
+                        if text.is_empty() {
+                            continue;
+                        }
+                        println!(
+                            "\n[Heard | lang={} | ep={}ms | asr={}ms]: \"{}\"",
+                            tr.language, ep_ms, tr.asr_latency_ms, text
+                        );
+
+                        let kws = detect_kws(text);
+                        if kws == KwsEvent::KillWord {
+                            engine.interrupts.on_voice_kill_word();
+                            println!("  -> KILL-WORD DETECTED! Stopped & reset.");
+                            engine.interrupts.reset();
+                            continue;
+                        }
+                        if require_wake_word && kws != KwsEvent::WakeWord {
+                            println!("  -> (ignored: wake word not heard)");
+                            continue;
+                        }
+
+                        let cmd_text = strip_wake_phrase(text);
+                        if cmd_text.is_empty() {
+                            continue;
+                        }
+                        let summary = engine.handle_utterance(&cmd_text);
+                        println!(
+                            "  -> {} | tier={} | verified={} | blocked={} | overhead={:.2}ms | actions={:?}",
+                            if summary.succeeded { "OK" } else { "BLOCKED" },
+                            summary.tier.as_str(),
+                            summary.verified_steps,
+                            summary.blocked_steps,
+                            summary.timing.total_ms(),
+                            summary.actions_executed
+                        );
+                    }
+                    Err(e) => eprintln!("[ASR warning] {e} (is local_asr_server.py running on 127.0.0.1:8178?)"),
+                }
+            }
+            Err(e) => {
+                eprintln!("[Mic stream stopped]: {e}");
+                break;
+            }
+        }
     }
 }

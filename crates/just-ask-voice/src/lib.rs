@@ -3,6 +3,7 @@ pub mod intent;
 pub mod kws;
 pub mod languages;
 pub mod live_asr;
+pub mod mic;
 
 #[cfg(test)]
 mod tests {
@@ -148,8 +149,31 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let handle = thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
-                let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf);
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut expected_total: Option<usize> = None;
+                loop {
+                    let Ok(n) = stream.read(&mut chunk) else { break };
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&chunk[..n]);
+                    if expected_total.is_none() {
+                        if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdrs = String::from_utf8_lossy(&req_buf[..pos]);
+                            let cl = hdrs
+                                .lines()
+                                .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().ok()).flatten())
+                                .unwrap_or(0);
+                            expected_total = Some(pos + 4 + cl);
+                        }
+                    }
+                    if let Some(total) = expected_total {
+                        if req_buf.len() >= total {
+                            break;
+                        }
+                    }
+                }
                 let body = r#"{"text":"નીચે સ્ક્રોલ કરો","language":"gu"}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -168,5 +192,30 @@ mod tests {
         assert_eq!(res.language, "gu");
         assert_eq!(res.engine, AsrEngine::IndicConformerLocal);
         assert!(res.endpoint_ms <= 140);
+    }
+
+    #[test]
+    fn live_pcm_mic_stream_endpoints_utterance_cleanly() {
+        use std::io::Cursor;
+
+        use super::mic::read_utterance_from_pcm_reader;
+
+        // 60ms ambient idle + 200ms speech + 200ms silence as raw 16kHz s16le PCM bytes
+        let mut pcm_bytes = Vec::new();
+        for _ in 0..(320 * 3) {
+            pcm_bytes.extend_from_slice(&50i16.to_le_bytes());
+        }
+        for _ in 0..(320 * 10) {
+            pcm_bytes.extend_from_slice(&12000i16.to_le_bytes());
+        }
+        for _ in 0..(320 * 10) {
+            pcm_bytes.extend_from_slice(&40i16.to_le_bytes());
+        }
+
+        let mut cursor = Cursor::new(pcm_bytes);
+        let (wav, ep_ms) = read_utterance_from_pcm_reader(&mut cursor, 5).expect("utterance captured");
+        assert_eq!(wav.sample_rate, 16_000);
+        assert!(wav.samples.len() >= 3200);
+        assert!(ep_ms <= 140, "expected <=140ms endpoint, got {ep_ms}ms");
     }
 }

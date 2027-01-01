@@ -118,11 +118,24 @@ impl NativeOsBackend {
     }
 
     fn linux_execute(&self, action: &Action) -> ActionResult {
+        let is_wayland = std::env::var("WAYLAND_DISPLAY").is_ok_and(|s| !s.is_empty());
         match action {
-            Action::Move { x, y } => run_status("xdotool", &["mousemove", &x.to_string(), &y.to_string()]),
+            Action::Move { x, y } => {
+                if is_wayland && cmd_available("ydotool") {
+                    run_status("ydotool", &["mousemove", "--absolute", "-x", &x.to_string(), "-y", &y.to_string()])
+                } else {
+                    run_status("xdotool", &["mousemove", &x.to_string(), &y.to_string()])
+                }
+            }
             Action::Click { x, y, right } => {
-                let btn = if *right { "3" } else { "1" };
-                run_status("xdotool", &["mousemove", &x.to_string(), &y.to_string(), "click", btn])
+                if is_wayland && cmd_available("ydotool") {
+                    let btn = if *right { "0xC1" } else { "0xC0" };
+                    let _ = run_status("ydotool", &["mousemove", "--absolute", "-x", &x.to_string(), "-y", &y.to_string()]);
+                    run_status("ydotool", &["click", btn])
+                } else {
+                    let btn = if *right { "3" } else { "1" };
+                    run_status("xdotool", &["mousemove", &x.to_string(), &y.to_string(), "click", btn])
+                }
             }
             Action::DoubleClick { x, y } => run_status(
                 "xdotool",
@@ -135,10 +148,29 @@ impl NativeOsBackend {
                     ScrollDirection::Left => "6",
                     ScrollDirection::Right => "7",
                 };
-                run_status("xdotool", &["click", "--repeat", &amount.to_string(), "--delay", "1", btn])
+                if is_wayland && cmd_available("ydotool") {
+                    let y_delta = match direction {
+                        ScrollDirection::Up => amount.to_string(),
+                        ScrollDirection::Down => (-amount).to_string(),
+                        _ => "0".into(),
+                    };
+                    run_status("ydotool", &["mousemove", "-w", "--", "0", &y_delta])
+                } else {
+                    run_status("xdotool", &["click", "--repeat", &amount.to_string(), "--delay", "1", btn])
+                }
             }
             Action::TypeText { text } => {
-                run_status("xdotool", &["type", "--clearmodifiers", "--delay", "1", text])
+                // Full Unicode support for Hindi/Gujarati/Punjabi scripts via Wayland wtype/wl-copy or X11 xclip/xdotool
+                if is_wayland && cmd_available("wtype") {
+                    run_status("wtype", &[text])
+                } else if !text.is_ascii() && cmd_available("xclip") {
+                    if copy_to_clipboard("xclip", &["-selection", "clipboard"], text) {
+                        return run_status("xdotool", &["key", "--clearmodifiers", "ctrl+v"]);
+                    }
+                    run_status("xdotool", &["type", "--clearmodifiers", "--delay", "1", text])
+                } else {
+                    run_status("xdotool", &["type", "--clearmodifiers", "--delay", "1", text])
+                }
             }
             Action::PressKey { combo } => {
                 let xdotool_key = map_key_combo_x11(combo);
@@ -147,13 +179,28 @@ impl NativeOsBackend {
             Action::OpenTarget { target } => {
                 let target_lower = target.to_ascii_lowercase();
                 let bin = match target_lower.as_str() {
-                    "chrome" => "google-chrome",
+                    "chrome" => {
+                        if cmd_available("google-chrome") { "google-chrome" }
+                        else if cmd_available("chromium") { "chromium" }
+                        else { "chromium-browser" }
+                    }
                     "firefox" => "firefox",
-                    "terminal" => "x-terminal-emulator",
-                    "calculator" => "gnome-calculator",
+                    "terminal" => {
+                        if cmd_available("x-terminal-emulator") { "x-terminal-emulator" }
+                        else if cmd_available("gnome-terminal") { "gnome-terminal" }
+                        else { "konsole" }
+                    }
+                    "calculator" => {
+                        if cmd_available("gnome-calculator") { "gnome-calculator" } else { "kcalc" }
+                    }
+                    "files" | "file manager" => "xdg-open",
                     _ => target.as_str(),
                 };
-                match Command::new(bin).spawn() {
+                let mut cmd = Command::new(bin);
+                if bin == "xdg-open" {
+                    cmd.arg(".");
+                }
+                match cmd.spawn() {
                     Ok(_) => ActionResult::Applied {
                         detail: format!("launched '{bin}'"),
                     },
@@ -162,9 +209,16 @@ impl NativeOsBackend {
                     },
                 }
             }
-            Action::Say { text } | Action::Done { summary: text } => ActionResult::OverlayRendered {
-                detail: text.clone(),
-            },
+            Action::Say { text } | Action::Done { summary: text } => {
+                if cmd_available("notify-send") {
+                    let _ = Command::new("notify-send")
+                        .args(["-a", "Just Ask", "-t", "3000", "Just Ask", text])
+                        .spawn();
+                }
+                ActionResult::OverlayRendered {
+                    detail: text.clone(),
+                }
+            }
             _ => ActionResult::Applied {
                 detail: format!("linux native dispatched {}", action.verb()),
             },
@@ -342,4 +396,30 @@ fn run_status(bin: &str, args: &[&str]) -> ActionResult {
             reason: format!("failed to run {bin}: {e}"),
         },
     }
+}
+
+fn cmd_available(bin: &str) -> bool {
+    Command::new("which")
+        .arg(bin)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn copy_to_clipboard(bin: &str, args: &[&str], text: &str) -> bool {
+    use std::io::Write;
+    let Ok(mut child) = Command::new(bin)
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(text.as_bytes());
+    }
+    child.wait().is_ok_and(|s| s.success())
 }

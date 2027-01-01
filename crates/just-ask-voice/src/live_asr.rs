@@ -162,6 +162,8 @@ impl LocalAsrClient {
         }
 
         let trimmed = &wav.samples[..speech_end_idx];
+        let wav_bytes = encode_wav_16k_mono(trimmed);
+        let wav_b64 = base64_encode(&wav_bytes);
         let engine = select_asr_engine(&self.language_hint, self.code_switching);
 
         let mut payload = JsonValue::object();
@@ -170,6 +172,7 @@ impl LocalAsrClient {
         payload.insert("sample_rate", wav.sample_rate as u64);
         payload.insert("sample_count", trimmed.len() as u64);
         payload.insert("hotwords", self.hotwords.join(","));
+        payload.insert("wav_b64", wav_b64);
         let body = payload.to_json_string();
 
         let t0 = Instant::now();
@@ -228,4 +231,20 @@ fn post_loopback_json(url: &str, body: &str) -> Result<String, String> {
     stream.read_to_string(&mut raw).map_err(|e| e.to_string())?;
     let (_, resp_body) = raw.split_once("\r\n\r\n").ok_or("malformed ASR HTTP response")?;
     Ok(resp_body.to_string())
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((triple >> 6) & 0x3F) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(triple & 0x3F) as usize] as char } else { '=' });
+    }
+    out
 }

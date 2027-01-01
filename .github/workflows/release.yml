@@ -1,0 +1,67 @@
+name: Release Prebuilt Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: just-ask-linux-x86_64
+            bin: just-ask
+            ext: tar.gz
+          - os: macos-latest
+            artifact: just-ask-macos-arm64
+            bin: just-ask
+            ext: tar.gz
+          - os: windows-latest
+            artifact: just-ask-windows-x86_64
+            bin: just-ask.exe
+            ext: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test & Build Release
+        run: |
+          cargo test --workspace
+          cargo build --release --bin just-ask
+      - name: Package Artifact
+        shell: bash
+        run: |
+          mkdir -p dist
+          if [ "${{ matrix.ext }}" = "tar.gz" ]; then
+            tar -czf "dist/${{ matrix.artifact }}.tar.gz" -C target/release "${{ matrix.bin }}"
+          else
+            7z a "dist/${{ matrix.artifact }}.zip" "./target/release/${{ matrix.bin }}"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/*
+
+  publish:
+    needs: build-release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
