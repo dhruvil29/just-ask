@@ -3,8 +3,8 @@
 
 Supports English, Hindi, Gujarati, Punjabi, Hinglish/Gujlish/Punglish, and 99+ languages
 using local faster-whisper (int8, zero API cost, zero cloud telemetry).
-Decodes 16 kHz PCM WAV directly to float32 NumPy in RAM (zero disk writes, zero PyAV dependency!).
-Binds STRICTLY to 127.0.0.1 so microphone audio NEVER leaves your Linux laptop.
+Decodes 16 kHz PCM WAV directly to float32 NumPy in RAM (zero disk writes, zero PyAV!).
+Optimized for sub-second laptop CPU latency with hallucination filtering.
 """
 
 from __future__ import annotations
@@ -20,8 +20,32 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("JUST_ASK_ASR_PORT", "8178"))
-MODEL_SIZE = os.environ.get("JUST_ASK_WHISPER_MODEL", "small")
-DEVICE = os.environ.get("JUST_ASK_ASR_DEVICE", "cpu")
+# `base` (74M params int8) is ~6-8x faster than `small` on laptop CPUs (~400-800ms)
+# while staying multilingual (EN/HI/GU/PA/99+ langs). Override with JUST_ASK_WHISPER_MODEL=small.
+MODEL_SIZE = os.environ.get("JUST_ASK_WHISPER_MODEL", "base")
+DEVICE = os.environ.get("JUST_ASK_ASR_DEVICE", "auto")
+
+# Known Whisper silence/noise hallucinations to silently discard
+HALLUCINATIONS = {
+    "thank you",
+    "thank you.",
+    "thank you for watching",
+    "thank you for watching.",
+    "thanks for watching",
+    "thanks for watching.",
+    "subscribe",
+    "subscribe.",
+    "¡suscríbete!",
+    "suscríbete",
+    "подписывайтесь",
+    "mbc",
+    "you",
+    "you.",
+    "bye.",
+    "bye",
+    "...",
+    ".",
+}
 
 _MODEL = None
 _MODEL_STATE = "loading"  # loading | ready | error
@@ -30,18 +54,38 @@ _MODEL_LOCK = threading.Lock()
 _INFER_LOCK = threading.Lock()
 
 
+def detect_best_device() -> tuple[str, str]:
+    if DEVICE != "auto":
+        return (DEVICE, "float16" if DEVICE == "cuda" else "int8")
+    if os.path.exists("/dev/nvidia0"):
+        try:
+            import ctranslate2
+
+            if ctranslate2.get_cuda_device_count() > 0:
+                return ("cuda", "float16")
+        except Exception:
+            pass
+    return ("cpu", "int8")
+
+
 def load_model_background() -> None:
     global _MODEL, _MODEL_STATE, _MODEL_ERROR
     try:
         from faster_whisper import WhisperModel
 
-        compute = "int8" if DEVICE in ("auto", "cpu") else "float16"
-        dev = "cpu" if DEVICE == "auto" else DEVICE
+        dev, compute = detect_best_device()
+        threads = max(2, min(8, os.cpu_count() or 4))
         print(
-            f"[Just Ask ASR] Pre-loading faster-whisper '{MODEL_SIZE}' ({dev}/{compute}) locally...",
+            f"[Just Ask ASR] Pre-loading faster-whisper '{MODEL_SIZE}' ({dev}/{compute}, threads={threads})...",
             flush=True,
         )
-        m = WhisperModel(MODEL_SIZE, device=dev, compute_type=compute)
+        m = WhisperModel(
+            MODEL_SIZE,
+            device=dev,
+            compute_type=compute,
+            cpu_threads=threads,
+            num_workers=1,
+        )
         with _MODEL_LOCK:
             _MODEL = m
             _MODEL_STATE = "ready"
@@ -56,9 +100,7 @@ def load_model_background() -> None:
 
 
 def decode_wav_to_float32_in_ram(wav_bytes: bytes):
-    """Decodes 16-bit PCM WAV bytes directly into a 1D float32 numpy array in RAM.
-    Completely bypasses PyAV (`av.open`) and avoids writing any audio to disk!
-    """
+    """Decodes 16-bit PCM WAV bytes directly into a 1D float32 numpy array in RAM."""
     import numpy as np
 
     with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
@@ -116,7 +158,6 @@ class AsrHandler(BaseHTTPRequestHandler):
 
             wav_b64 = req.get("wav_b64", "")
             lang = req.get("language", "auto")
-            hotwords = req.get("hotwords", "")
 
             if not wav_b64:
                 self._send_json(400, {"error": "missing wav_b64"})
@@ -124,20 +165,35 @@ class AsrHandler(BaseHTTPRequestHandler):
 
             wav_bytes = base64.b64decode(wav_b64)
             audio_np = decode_wav_to_float32_in_ram(wav_bytes)
-            if audio_np.size < 1600:
+            # Ignore clips shorter than 0.25s or near-silent noise
+            if audio_np.size < 4000 or float((audio_np * audio_np).mean() ** 0.5) < 0.012:
                 self._send_json(200, {"text": "", "language": lang or "en"})
                 return
 
             lang_arg = None if lang in ("", "auto") else lang
             with _INFER_LOCK:
+                # NOTE: Do NOT pass comma-separated hotwords as initial_prompt (causes Whisper hallucinations).
+                # `without_timestamps=True` + `beam_size=1` cuts CPU decode time dramatically.
                 segments, info = model.transcribe(
                     audio_np,
                     language=lang_arg,
                     beam_size=1,
+                    best_of=1,
+                    without_timestamps=True,
+                    condition_on_previous_text=False,
+                    no_speech_threshold=0.6,
                     vad_filter=False,
-                    initial_prompt=hotwords or None,
                 )
-                text = " ".join(seg.text.strip() for seg in segments).strip()
+                kept = []
+                for seg in segments:
+                    if getattr(seg, "no_speech_prob", 0.0) > 0.72:
+                        continue
+                    t = seg.text.strip()
+                    if t and t.lower() not in HALLUCINATIONS:
+                        kept.append(t)
+                text = " ".join(kept).strip()
+                if text.lower() in HALLUCINATIONS:
+                    text = ""
                 detected_lang = getattr(info, "language", lang or "en")
 
             self._send_json(200, {"text": text, "language": detected_lang})

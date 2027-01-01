@@ -159,22 +159,41 @@ pub fn match_instant_intent(utterance: &str, ctx: &InstantContext) -> Option<Int
         }
     }
 
-    // 7. Open app (EN: "open Chrome", HI: "Chrome kholo" / "क्रोम खोलो", GU: "Chrome khol" / "Chrome ખોલો", PA: "Chrome ਖੋਲ੍ਹੋ")
+    // 7. Instant YouTube / Google search in EN/HI/GU/PA ("search youtube for ...", "youtube par ... chalao", "google search ...")
+    if let Some(url) = extract_web_search_url(trimmed) {
+        return Some(hit(Action::OpenTarget { target: url }, lang, 0.98, "web_search"));
+    }
+
+    // 8. Instant Volume / Media controls ("volume up", "volume down", "mute", "awaz badhao", "awaz kam karo")
+    if matches_any(&norm, &["volume up", "increase volume", "awaz badhao", "avaj vadharo", "आवाज़ बढ़ाओ", "અવાજ વધારો"]) {
+        return Some(hit(Action::PressKey { combo: "XF86AudioRaiseVolume".into() }, lang, 0.98, "volume_up"));
+    }
+    if matches_any(&norm, &["volume down", "decrease volume", "awaz kam karo", "avaj ochho kar", "आवाज़ कम करो", "અવાજ ઓછો કરો"]) {
+        return Some(hit(Action::PressKey { combo: "XF86AudioLowerVolume".into() }, lang, 0.98, "volume_down"));
+    }
+    if matches_any(&norm, &["mute", "unmute", "mute karo", "awaz band karo", "म्यूट करो"]) {
+        return Some(hit(Action::PressKey { combo: "XF86AudioMute".into() }, lang, 0.98, "volume_mute"));
+    }
+    if matches_any(&norm, &["play", "pause", "play pause", "chalao", "rok do"]) {
+        return Some(hit(Action::PressKey { combo: "XF86AudioPlay".into() }, lang, 0.96, "media_play_pause"));
+    }
+
+    // 9. Open app or well-known website (EN: "open YouTube", "open Chrome", HI: "YouTube kholo", GU: "Chrome khol", PA: "Chrome ਖੋਲ੍ਹੋ")
     if let Some(app) = extract_open_app_target(trimmed) {
         return Some(hit(Action::OpenTarget { target: app }, lang, 0.97, "open_app"));
     }
 
-    // 8. Quit app (always routed through SafetyGate confirmation!)
+    // 10. Quit app (always routed through SafetyGate confirmation!)
     if let Some(app) = extract_quit_app_target(trimmed) {
         return Some(hit(Action::QuitApp { app }, lang, 0.97, "quit_app"));
     }
 
-    // 9. Direct dictation / type ("type hello world", "likho Namaste", "lakho Kem cho")
+    // 11. Direct dictation / type ("type hello world", "likho Namaste", "lakho Kem cho")
     if let Some(payload) = extract_type_payload(trimmed) {
         return Some(hit(Action::TypeText { text: payload }, lang, 0.96, "type_text"));
     }
 
-    // 10. Direct named button press ("click Search", "Search par click karo", "Search button dabao")
+    // 12. Direct named button press ("click Search", "Search par click karo", "Search button dabao")
     if let Some(target) = extract_named_click_target(trimmed) {
         return Some(hit(Action::ElNamedPress { name: target }, lang, 0.94, "named_press"));
     }
@@ -393,6 +412,83 @@ fn extract_named_click_target(raw: &str) -> Option<String> {
     None
 }
 
+fn extract_web_search_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches(['.', '!', '?', '।']);
+    let lower = trimmed.to_lowercase();
+
+    // YouTube search: "search youtube for lofi", "play lofi on youtube", "youtube search lofi"
+    for prefix in [
+        "search youtube for ",
+        "youtube search ",
+        "search on youtube ",
+        "play on youtube ",
+        "youtube par ",
+        "youtube pe ",
+    ] {
+        if lower.starts_with(prefix) {
+            let mut q = trimmed[prefix.len()..].trim().to_string();
+            for trail in [" chalao", " search karo", " play karo", " chalu karo"] {
+                if q.to_lowercase().ends_with(trail) {
+                    q.truncate(q.len() - trail.len());
+                }
+            }
+            let q = q.trim();
+            if !q.is_empty() {
+                return Some(format!(
+                    "https://www.youtube.com/results?search_query={}",
+                    url_encode(q)
+                ));
+            }
+        }
+    }
+    if lower.starts_with("play ") && lower.ends_with(" on youtube") {
+        let q = trimmed[5..trimmed.len() - " on youtube".len()].trim();
+        if !q.is_empty() {
+            return Some(format!(
+                "https://www.youtube.com/results?search_query={}",
+                url_encode(q)
+            ));
+        }
+    }
+
+    // Google search: "google weather in toronto", "search google for rust", "google par weather search karo"
+    for prefix in [
+        "search google for ",
+        "google search ",
+        "google for ",
+        "google ",
+        "google par ",
+        "google pe ",
+    ] {
+        if lower.starts_with(prefix) {
+            let mut q = trimmed[prefix.len()..].trim().to_string();
+            for trail in [" search karo", " dhundo", " shodho", " labho"] {
+                if q.to_lowercase().ends_with(trail) {
+                    q.truncate(q.len() - trail.len());
+                }
+            }
+            let q = q.trim();
+            if !q.is_empty() && !q.eq_ignore_ascii_case("chrome") && !q.eq_ignore_ascii_case("kholo") {
+                return Some(format!("https://www.google.com/search?q={}", url_encode(q)));
+            }
+        }
+    }
+
+    None
+}
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.as_bytes() {
+        match *b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => out.push(*b as char),
+            b' ' => out.push('+'),
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
 fn canonical_app_name(raw: &str) -> String {
     match raw.trim().to_lowercase().as_str() {
         "क्रोम" | "ક્રોમ" | "ਕ੍ਰੋਮ" | "chrome" | "google chrome" => "Chrome".into(),
@@ -401,8 +497,15 @@ fn canonical_app_name(raw: &str) -> String {
         "कैलकुलेटर" | "કેલ્ક્યુલેટર" | "ਕੈਲਕੁਲੇਟਰ" | "calculator" => "Calculator".into(),
         "नोट्स" | "નોટ્સ" | "notes" => "Notes".into(),
         "टर्मिनल" | "ટર્મિનલ" | "terminal" => "Terminal".into(),
-        "व्हाट्सएप" | "વોટ્સએપ" | "whatsapp" => "WhatsApp".into(),
         "सेटिंग्स" | "સેટિંગ્સ" | "ਸੈਟਿੰਗਾਂ" | "settings" => "Settings".into(),
+        "youtube" | "यूट्यूब" | "યુટ્યુબ" | "ਯੂਟਿਊਬ" => "https://www.youtube.com".into(),
+        "google" | "गूगल" | "ગૂગલ" => "https://www.google.com".into(),
+        "gmail" | "जीमेल" => "https://mail.google.com".into(),
+        "github" => "https://github.com".into(),
+        "chatgpt" => "https://chatgpt.com".into(),
+        "whatsapp" | "व्हाट्सएप" | "વોટ્સએપ" => "https://web.whatsapp.com".into(),
+        "spotify" => "https://open.spotify.com".into(),
+        "google maps" | "maps" => "https://maps.google.com".into(),
         _ => raw.trim().to_string(),
     }
 }

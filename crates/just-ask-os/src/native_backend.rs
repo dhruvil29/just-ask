@@ -178,6 +178,20 @@ impl NativeOsBackend {
             }
             Action::OpenTarget { target } => {
                 let target_lower = target.to_ascii_lowercase();
+                if target_lower.starts_with("http://") || target_lower.starts_with("https://") {
+                    match Command::new("xdg-open").arg(target).spawn() {
+                        Ok(_) => {
+                            return ActionResult::Applied {
+                                detail: format!("opened URL '{target}'"),
+                            };
+                        }
+                        Err(e) => {
+                            return ActionResult::Refused {
+                                reason: format!("failed to open URL '{target}': {e}"),
+                            };
+                        }
+                    }
+                }
                 let bin = match target_lower.as_str() {
                     "chrome" => {
                         if cmd_available("google-chrome") { "google-chrome" }
@@ -350,7 +364,11 @@ fn map_key_combo_x11(combo: &str) -> String {
     combo
         .split('+')
         .map(|part| {
-            let lower = part.trim().to_ascii_lowercase();
+            let trimmed = part.trim();
+            if trimmed.starts_with("XF86") {
+                return trimmed.to_string();
+            }
+            let lower = trimmed.to_ascii_lowercase();
             match lower.as_str() {
                 "ctrl" | "control" => "ctrl".to_string(),
                 "cmd" | "super" | "meta" => "Super_L".to_string(),

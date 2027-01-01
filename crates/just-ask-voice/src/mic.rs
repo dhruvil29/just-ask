@@ -101,15 +101,23 @@ impl LiveMicStream {
         Ok(Self { backend, child })
     }
 
-    /// Reads one complete spoken utterance using our <120 ms `FastEndpointDetector`,
-    /// ignoring tiny <200ms ambient blips/clicks.
+    /// Reads one complete spoken utterance using a 300 ms pre-roll buffer (never clips
+    /// first syllables like "Open...") and a natural 420 ms turn-end pause for live speech.
     pub fn read_next_utterance(&mut self, max_seconds: u64) -> Result<(WavAudio, u64), String> {
         let stdout = self
             .child
             .stdout
             .as_mut()
             .ok_or_else(|| "microphone stdout unavailable".to_string())?;
-        read_utterance_from_pcm_reader(stdout, max_seconds)
+        let live_cfg = EndpointConfig {
+            frame_ms: 20,
+            clean_silence_ms: 420,
+            semantic_complete_silence_ms: 280,
+            noise_escape_ms: 640,
+            speech_snr_ratio: 3.0,
+            cough_transient_max_ms: 140,
+        };
+        read_utterance_from_pcm_reader_with_cfg(stdout, max_seconds, live_cfg)
     }
 
     pub fn stop(&mut self) {
@@ -124,20 +132,32 @@ impl Drop for LiveMicStream {
     }
 }
 
-/// Pure testable PCM stream reader (16 kHz mono s16le -> 20 ms chunks -> FastEndpointDetector).
-/// Filters out accidental <160ms clicks/pops so background noise never spams the ASR server.
+/// Pure testable PCM stream reader using default fast endpoint config (used by unit tests & benchmarks).
 pub fn read_utterance_from_pcm_reader<R: Read>(
     reader: &mut R,
     max_seconds: u64,
 ) -> Result<(WavAudio, u64), String> {
+    read_utterance_from_pcm_reader_with_cfg(reader, max_seconds, EndpointConfig::default())
+}
+
+pub fn read_utterance_from_pcm_reader_with_cfg<R: Read>(
+    reader: &mut R,
+    max_seconds: u64,
+    cfg: EndpointConfig,
+) -> Result<(WavAudio, u64), String> {
+    use std::collections::VecDeque;
+
     const FRAME_SAMPLES: usize = 320; // 20 ms at 16 kHz
     const FRAME_BYTES: usize = FRAME_SAMPLES * 2;
-    const MIN_SPEECH_FRAMES: usize = 8; // >= 160 ms of real speech before sending to ASR
+    const MIN_SPEECH_FRAMES: usize = 10; // >= 200 ms of real speech before sending to ASR
+    const PRE_ROLL_FRAMES: usize = 15; // 300 ms pre-roll so start of word is never clipped!
     let max_frames = (max_seconds.max(1) * 50) as usize;
 
-    let mut detector = FastEndpointDetector::new(EndpointConfig::default());
+    let mut detector = FastEndpointDetector::new(cfg);
     let mut raw_buf = [0u8; FRAME_BYTES];
-    let mut samples_buf = Vec::with_capacity(FRAME_SAMPLES * 50);
+    let mut pre_roll: VecDeque<[f32; FRAME_SAMPLES]> = VecDeque::with_capacity(PRE_ROLL_FRAMES + 1);
+    let mut samples_buf = Vec::with_capacity(FRAME_SAMPLES * 60);
+    let mut in_utterance = false;
     let mut speaking_frames = 0usize;
     let mut frames_in_utterance = 0usize;
 
@@ -150,7 +170,7 @@ pub fn read_utterance_from_pcm_reader<R: Read>(
                         channels: 1,
                         samples: samples_buf,
                     },
-                    120,
+                    cfg.clean_silence_ms,
                 ));
             }
             return Err(format!("audio stream ended: {e}"));
@@ -163,8 +183,19 @@ pub fn read_utterance_from_pcm_reader<R: Read>(
         }
 
         match detector.push_frame(&frame, false) {
-            EndpointState::Idle => {}
+            EndpointState::Idle => {
+                if pre_roll.len() >= PRE_ROLL_FRAMES {
+                    pre_roll.pop_front();
+                }
+                pre_roll.push_back(frame);
+            }
             EndpointState::Speaking => {
+                if !in_utterance {
+                    in_utterance = true;
+                    for pre in pre_roll.drain(..) {
+                        samples_buf.extend_from_slice(&pre);
+                    }
+                }
                 speaking_frames += 1;
                 samples_buf.extend_from_slice(&frame);
                 frames_in_utterance += 1;
@@ -195,8 +226,8 @@ pub fn read_utterance_from_pcm_reader<R: Read>(
             }
             EndpointState::Endpointed { endpoint_latency_ms, .. } => {
                 if speaking_frames < MIN_SPEECH_FRAMES {
-                    // Discard tiny noise click / desk thump and keep listening silently
                     samples_buf.clear();
+                    in_utterance = false;
                     speaking_frames = 0;
                     frames_in_utterance = 0;
                     continue;
