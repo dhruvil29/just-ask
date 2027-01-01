@@ -15,8 +15,38 @@ import json
 import os
 import threading
 import traceback
+import urllib.error
+import urllib.request
+import uuid
 import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+
+def load_user_env_file() -> None:
+    """Loads optional KEY=VALUE pairs from ~/.config/just-ask/env without overriding existing env."""
+    env_path = Path.home() / ".config" / "just-ask" / "env"
+    if not env_path.is_file():
+        return
+    try:
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if k and k not in os.environ:
+                os.environ[k] = v
+    except Exception:
+        pass
+
+
+load_user_env_file()
 
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("JUST_ASK_ASR_PORT", "8178"))
@@ -24,6 +54,9 @@ PORT = int(os.environ.get("JUST_ASK_ASR_PORT", "8178"))
 # while staying multilingual (EN/HI/GU/PA/99+ langs). Override with JUST_ASK_WHISPER_MODEL=small.
 MODEL_SIZE = os.environ.get("JUST_ASK_WHISPER_MODEL", "base")
 DEVICE = os.environ.get("JUST_ASK_ASR_DEVICE", "auto")
+ASR_MODE = os.environ.get("JUST_ASK_ASR_MODE", "auto").lower()  # auto | local | groq
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+GROQ_WHISPER_MODEL = os.environ.get("JUST_ASK_GROQ_WHISPER_MODEL", "whisper-large-v3-turbo")
 
 # Known Whisper silence/noise hallucinations to silently discard
 HALLUCINATIONS = {
@@ -48,7 +81,8 @@ HALLUCINATIONS = {
 }
 
 _MODEL = None
-_MODEL_STATE = "loading"  # loading | ready | error
+_MODEL_STATE = "ready" if (GROQ_API_KEY and ASR_MODE != "local") else "loading"
+_MODEL_BACKEND = f"groq:{GROQ_WHISPER_MODEL}" if (GROQ_API_KEY and ASR_MODE != "local") else "loading"
 _MODEL_ERROR = ""
 _MODEL_LOCK = threading.Lock()
 _INFER_LOCK = threading.Lock()
@@ -75,7 +109,7 @@ def candidate_backends() -> list[tuple[str, str]]:
 
 
 def load_model_background() -> None:
-    global _MODEL, _MODEL_STATE, _MODEL_ERROR
+    global _MODEL, _MODEL_STATE, _MODEL_BACKEND, _MODEL_ERROR
     try:
         import numpy as np
         from faster_whisper import WhisperModel
@@ -86,7 +120,7 @@ def load_model_background() -> None:
         for dev, compute in candidate_backends():
             try:
                 print(
-                    f"[Just Ask ASR] Trying faster-whisper '{MODEL_SIZE}' ({dev}/{compute}, threads={threads})...",
+                    f"[Just Ask ASR] Trying local faster-whisper '{MODEL_SIZE}' ({dev}/{compute}, threads={threads})...",
                     flush=True,
                 )
                 m = WhisperModel(
@@ -109,9 +143,11 @@ def load_model_background() -> None:
                 with _MODEL_LOCK:
                     _MODEL = m
                     _MODEL_STATE = "ready"
+                    if not (GROQ_API_KEY and ASR_MODE != "local"):
+                        _MODEL_BACKEND = f"local:{MODEL_SIZE}({dev}/{compute})"
                     _MODEL_ERROR = ""
                 print(
-                    f"[Just Ask ASR] Model READY & warmed up on http://127.0.0.1:8178 ({dev}/{compute})!",
+                    f"[Just Ask ASR] Local fallback READY & warmed up ({dev}/{compute})!",
                     flush=True,
                 )
                 return
@@ -124,10 +160,10 @@ def load_model_background() -> None:
         raise last_exc or RuntimeError("no working faster-whisper backend found")
     except Exception as exc:
         with _MODEL_LOCK:
-            _MODEL_STATE = "error"
-            _MODEL_ERROR = f"{type(exc).__name__}: {exc}"
-        print(f"[Just Ask ASR] Model load failed: {_MODEL_ERROR}", flush=True)
-        traceback.print_exc()
+            if not (GROQ_API_KEY and ASR_MODE != "local"):
+                _MODEL_STATE = "error"
+                _MODEL_ERROR = f"{type(exc).__name__}: {exc}"
+        print(f"[Just Ask ASR] Local model load note: {type(exc).__name__}: {exc}", flush=True)
 
 
 def decode_wav_to_float32_in_ram(wav_bytes: bytes):
@@ -148,6 +184,62 @@ def decode_wav_to_float32_in_ram(wav_bytes: bytes):
     return audio
 
 
+def transcribe_via_groq(wav_bytes: bytes, lang: str) -> tuple[str, str]:
+    """Ultra-fast (~150-250ms) free-tier Groq Whisper Large-v3-Turbo for EN/HI/GU/PA/99+ langs."""
+    boundary = f"----JustAskBoundary{uuid.uuid4().hex}"
+    parts: list[bytes] = []
+
+    def add_field(name: str, value: str) -> None:
+        parts.append(
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n".encode("utf-8")
+        )
+
+    add_field("model", GROQ_WHISPER_MODEL)
+    add_field("response_format", "verbose_json")
+    add_field("temperature", "0")
+    if lang and lang != "auto":
+        add_field("language", lang)
+
+    parts.append(
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\n"
+        f"Content-Type: audio/wav\r\n\r\n".encode("utf-8")
+    )
+    parts.append(wav_bytes)
+    parts.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+    body = b"".join(parts)
+
+    req = urllib.request.Request(
+        "https://api.groq.com/openai/v1/audio/transcriptions",
+        data=body,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {GROQ_API_KEY}",
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "User-Agent": "just-ask/2.0",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    text = (data.get("text") or "").strip()
+    if text.lower() in HALLUCINATIONS:
+        text = ""
+    detected_lang = (data.get("language") or lang or "en").lower()
+    # Map full Groq language names to ISO-639-1 codes
+    lang_map = {
+        "english": "en",
+        "hindi": "hi",
+        "gujarati": "gu",
+        "punjabi": "pa",
+        "marathi": "mr",
+        "tamil": "ta",
+        "telugu": "te",
+        "bengali": "bn",
+        "urdu": "ur",
+    }
+    detected_lang = lang_map.get(detected_lang, detected_lang[:2] if len(detected_lang) >= 2 else "en")
+    return text, detected_lang
+
+
 class AsrHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -159,7 +251,8 @@ class AsrHandler(BaseHTTPRequestHandler):
             with _MODEL_LOCK:
                 payload = {
                     "status": _MODEL_STATE,
-                    "model": MODEL_SIZE,
+                    "backend": _MODEL_BACKEND,
+                    "model": GROQ_WHISPER_MODEL if (GROQ_API_KEY and ASR_MODE != "local") else MODEL_SIZE,
                     "host": HOST,
                     "error": _MODEL_ERROR,
                 }
@@ -172,20 +265,6 @@ class AsrHandler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(length)
             req = json.loads(raw.decode("utf-8"))
-
-            with _MODEL_LOCK:
-                state = _MODEL_STATE
-                err = _MODEL_ERROR
-                model = _MODEL
-
-            if state == "loading" or model is None:
-                msg = (
-                    f"ASR model failed to load: {err}"
-                    if state == "error"
-                    else "ASR model is still downloading/loading; please wait a moment"
-                )
-                self._send_json(503, {"error": msg, "status": state})
-                return
 
             wav_b64 = req.get("wav_b64", "")
             lang = req.get("language", "auto")
@@ -201,9 +280,31 @@ class AsrHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"text": "", "language": lang or "en"})
                 return
 
+            # Fast path: Free-tier Groq Whisper Large-v3-Turbo (~150-250ms!)
+            if GROQ_API_KEY and ASR_MODE != "local":
+                try:
+                    text, detected_lang = transcribe_via_groq(wav_bytes, lang)
+                    self._send_json(200, {"text": text, "language": detected_lang, "backend": "groq"})
+                    return
+                except Exception as exc:
+                    print(f"[Just Ask ASR] Groq fast-path error ({exc}); falling back to local Whisper...", flush=True)
+
+            with _MODEL_LOCK:
+                state = _MODEL_STATE
+                err = _MODEL_ERROR
+                model = _MODEL
+
+            if model is None:
+                msg = (
+                    f"ASR model failed to load: {err}"
+                    if state == "error"
+                    else "ASR model is still downloading/loading; please wait a moment"
+                )
+                self._send_json(503, {"error": msg, "status": state})
+                return
+
             lang_arg = None if lang in ("", "auto") else lang
             with _INFER_LOCK:
-                # NOTE: Do NOT pass comma-separated hotwords as initial_prompt (causes Whisper hallucinations).
                 # `without_timestamps=True` + `beam_size=1` cuts CPU decode time dramatically.
                 segments, info = model.transcribe(
                     audio_np,
@@ -227,7 +328,7 @@ class AsrHandler(BaseHTTPRequestHandler):
                     text = ""
                 detected_lang = getattr(info, "language", lang or "en")
 
-            self._send_json(200, {"text": text, "language": detected_lang})
+            self._send_json(200, {"text": text, "language": detected_lang, "backend": "local"})
         except Exception as exc:
             traceback.print_exc()
             self._send_json(500, {"error": f"{type(exc).__name__}: {exc}"})
@@ -243,7 +344,8 @@ class AsrHandler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
-    print(f"[Just Ask ASR] Starting on http://{HOST}:{PORT}/transcribe (model={MODEL_SIZE})", flush=True)
+    mode_desc = f"Groq {GROQ_WHISPER_MODEL} (~150ms) + local fallback" if (GROQ_API_KEY and ASR_MODE != "local") else f"100% local faster-whisper '{MODEL_SIZE}'"
+    print(f"[Just Ask ASR] Starting on http://{HOST}:{PORT}/transcribe ({mode_desc})", flush=True)
     loader = threading.Thread(target=load_model_background, daemon=True)
     loader.start()
     ThreadingHTTPServer.allow_reuse_address = True

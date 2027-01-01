@@ -59,6 +59,9 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_srv = Arc::clone(&calls);
 
+        let saw_image_url = Arc::new(AtomicUsize::new(0));
+        let saw_img_srv = Arc::clone(&saw_image_url);
+
         // Spawn a real loopback OpenAI-compatible mock server simulating:
         // Call 1 (System-1 fast): returns empty string -> falls back to System-2
         // Call 2 (System-2 attempt 1): returns empty string (Freefall #3722) -> triggers retry
@@ -66,8 +69,41 @@ mod tests {
         let handle = thread::spawn(move || {
             for _ in 0..3 {
                 if let Ok((mut stream, _)) = listener.accept() {
+                    let mut raw = Vec::new();
                     let mut buf = [0u8; 4096];
-                    let _ = stream.read(&mut buf);
+                    let mut content_len = 0usize;
+                    let mut header_end = None;
+                    loop {
+                        match stream.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                raw.extend_from_slice(&buf[..n]);
+                                if header_end.is_none() {
+                                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                        header_end = Some(pos + 4);
+                                        let hdr = String::from_utf8_lossy(&raw[..pos]);
+                                        for line in hdr.lines() {
+                                            if let Some((k, v)) = line.split_once(':') {
+                                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                                    content_len = v.trim().parse().unwrap_or(0);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(he) = header_end {
+                                    if raw.len() >= he + content_len {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let req_str = String::from_utf8_lossy(&raw);
+                    if req_str.contains("\"image_url\"") && req_str.contains("data:image/png;base64,") {
+                        saw_img_srv.fetch_add(1, Ordering::SeqCst);
+                    }
                     let n = calls_srv.fetch_add(1, Ordering::SeqCst);
                     let body = if n < 2 {
                         r#"{"choices":[{"message":{"content":""}}]}"#
@@ -103,8 +139,25 @@ mod tests {
         assert_eq!(summary.tier, PlanTier::Tier3System2Deliberative);
         assert_eq!(engine.os.graph.find_by_id(3).unwrap().value, "Results for Dhruvil");
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            saw_image_url.load(Ordering::SeqCst),
+            3,
+            "every Vision LLM call must include PrivacyShield-masked PNG image_url"
+        );
 
         // Verify non-loopback `local:` spec is rejected by security guard
         assert!(ProviderSpec::parse("local:http://evil.example.com/v1|m").is_err());
+    }
+
+    #[test]
+    fn unconfigured_open_ended_goal_reports_needs_ai_model_honestly() {
+        let mut engine = JustAskEngine::new(
+            SimDesktop::directory_fixture(Platform::Linux),
+            ExecutionMode::Drive,
+        );
+        let summary = engine.handle_utterance("summarize the revenue trends on this chart and draft an email");
+        assert!(!summary.succeeded, "must not fake success when no AI model is connected");
+        assert!(summary.needs_ai_model);
+        assert_eq!(summary.tier, PlanTier::NeedsAiModel);
     }
 }

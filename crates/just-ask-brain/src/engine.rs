@@ -26,6 +26,7 @@ pub struct RunSummary {
     pub tier: PlanTier,
     pub detected_lang: &'static str,
     pub succeeded: bool,
+    pub needs_ai_model: bool,
     pub verified_steps: usize,
     pub blocked_steps: usize,
     pub confirmation_prompts: usize,
@@ -51,6 +52,7 @@ pub struct JustAskEngine<B: OsBackend> {
     pub audit: AuditChain,
     pub model: Box<dyn ModelBackend>,
     pub auto_approve_confirmations: bool,
+    pub max_live_turns: usize,
     last_action: Option<Action>,
     step_counter: u32,
 }
@@ -71,68 +73,105 @@ impl<B: OsBackend> JustAskEngine<B> {
             audit: AuditChain::new(),
             model: Box::new(LocalFastModelBackend::default()),
             auto_approve_confirmations: false,
+            max_live_turns: 1,
             last_action: None,
             step_counter: 0,
         }
     }
 
     /// Executes a spoken or typed user request end-to-end with full safety,
-    /// verification, 8-clock timing, and hash-chained audit logging.
+    /// multimodal vision screenshot handoff, bounded multi-turn observation loop,
+    /// verification, 8-clock timing, and SHA-256 audit trail.
     pub fn handle_utterance(&mut self, utterance: &str) -> RunSummary {
         let mut timing = EightClockTiming::default();
-
-        // 1. Capture frame + snapshot UI graph + PrivacyShield blackout + TileDiffer
-        let t_cap = Instant::now();
-        let ui_before = self.os.snapshot_ui_graph();
-        let mut frame = self.os.capture_frame();
-        let mask_outcome = self.privacy.mask_frame(&mut frame, Some(&ui_before));
-        let mut frames_forwarded = 0usize;
-        if let PrivacyMaskOutcome::Allowed { .. } = mask_outcome {
-            let fp = ui_before.structural_fingerprint();
-            if matches!(self.differ.evaluate(&frame, fp, false), FrameGateDecision::Forward { .. }) {
-                self.ring.push_frame(frame);
-                frames_forwarded = 1;
-            }
-        }
-        let audio_cues = self.os.recent_audio_cues(ui_before.timestamp_ms.saturating_sub(5_000));
-        timing.capture_ax_us = t_cap.elapsed().as_micros() as u64;
-
-        // 2. On-Screen Prompt-Injection Firewall scan (< 0.5 ms)
-        let t_pi = Instant::now();
-        let pi_report = self.firewall.scan_ui_graph(&ui_before);
-        self.gate.strict_injection_mode = pi_report.enforce_strict_confirmation;
-        timing.pi_scan_us = t_pi.elapsed().as_micros() as u64;
-
-        // 3. 4-Tier Hybrid Planning
-        let t_plan = Instant::now();
-        let instant_ctx = InstantContext {
-            platform: Some(self.os.platform()),
-            is_browser: ui_before.is_browser,
-            last_action: self.last_action.clone(),
-        };
-        let plan = plan_for_goal(
-            utterance,
-            self.mode,
-            &ui_before,
-            &instant_ctx,
-            &self.memory,
-            &audio_cues,
-            &self.firewall,
-            self.model.as_ref(),
-        );
-        timing.plan_us = t_plan.elapsed().as_micros() as u64;
-
         let mut verified_steps = 0usize;
         let mut blocked_steps = 0usize;
         let mut confirmation_prompts = 0usize;
         let mut actions_executed = Vec::new();
         let mut succeeded = true;
+        let mut frames_forwarded = 0usize;
+        let mut injection_detected = false;
+        let mut final_tier = PlanTier::Tier0Instant;
+        let mut detected_lang: &'static str = "en";
+        let mut needs_ai_model = false;
+        let mut simulated_model_ms = 0u64;
+        let mut prompt_tokens_est = 0usize;
 
-        for action in &plan.actions {
-            if self.interrupts.killed || self.interrupts.paused {
-                succeeded = false;
+        let turns_allowed = if self.model.is_live_ai() {
+            self.max_live_turns.max(1)
+        } else {
+            1
+        };
+
+        for turn in 0..turns_allowed {
+            // 1. Capture frame + snapshot UI graph + PrivacyShield blackout + TileDiffer
+            let t_cap = Instant::now();
+            let ui_before = self.os.snapshot_ui_graph();
+            let mut frame = self.os.capture_frame();
+            let mask_outcome = self.privacy.mask_frame(&mut frame, Some(&ui_before));
+            let masked_frame_for_vlm = if let PrivacyMaskOutcome::Allowed { .. } = mask_outcome {
+                let fp = ui_before.structural_fingerprint();
+                if matches!(self.differ.evaluate(&frame, fp, false), FrameGateDecision::Forward { .. }) {
+                    self.ring.push_frame(frame.clone());
+                    frames_forwarded += 1;
+                }
+                Some(frame)
+            } else {
+                None
+            };
+            let audio_cues = self.os.recent_audio_cues(ui_before.timestamp_ms.saturating_sub(5_000));
+            timing.capture_ax_us += t_cap.elapsed().as_micros() as u64;
+
+            // 2. On-Screen Prompt-Injection Firewall scan (< 0.5 ms)
+            let t_pi = Instant::now();
+            let pi_report = self.firewall.scan_ui_graph(&ui_before);
+            self.gate.strict_injection_mode = pi_report.enforce_strict_confirmation;
+            if pi_report.detected {
+                injection_detected = true;
+            }
+            timing.pi_scan_us += t_pi.elapsed().as_micros() as u64;
+
+            // 3. 4-Tier Hybrid Planning (with PrivacyShield-masked screenshot for Vision LLMs!)
+            let t_plan = Instant::now();
+            let instant_ctx = InstantContext {
+                platform: Some(self.os.platform()),
+                is_browser: ui_before.is_browser,
+                last_action: self.last_action.clone(),
+            };
+            let plan = plan_for_goal(
+                utterance,
+                self.mode,
+                &ui_before,
+                masked_frame_for_vlm.as_ref(),
+                &instant_ctx,
+                &self.memory,
+                &audio_cues,
+                &self.firewall,
+                self.model.as_ref(),
+            );
+            timing.plan_us += t_plan.elapsed().as_micros() as u64;
+            final_tier = plan.tier;
+            detected_lang = plan.detected_lang;
+            needs_ai_model = plan.needs_ai_model;
+            simulated_model_ms += plan.simulated_model_ms;
+            prompt_tokens_est = prompt_tokens_est.max(plan.prompt_tokens_est);
+
+            if plan.needs_ai_model || plan.actions.is_empty() {
                 break;
             }
+
+            let mut saw_terminal = false;
+            let mut turn_mutated = false;
+
+            for action in &plan.actions {
+                if self.interrupts.killed || self.interrupts.paused {
+                    succeeded = false;
+                    saw_terminal = true;
+                    break;
+                }
+                if matches!(action, Action::Done { .. } | Action::Say { .. }) {
+                    saw_terminal = true;
+                }
             if matches!(action, Action::StopAll) {
                 self.interrupts.on_voice_kill_word();
                 self.audit.append(
@@ -232,6 +271,9 @@ impl<B: OsBackend> JustAskEngine<B> {
             self.step_counter += 1;
             if ver.verified {
                 verified_steps += 1;
+                if !matches!(action, Action::Done { .. } | Action::Say { .. }) {
+                    turn_mutated = true;
+                }
                 self.last_action = Some(action.clone());
                 actions_executed.push(scrub_detail.clone());
             } else {
@@ -264,6 +306,25 @@ impl<B: OsBackend> JustAskEngine<B> {
                 verified: ver.verified,
                 raw_observation: ver.evidence,
             });
+            }
+
+            // Stop multi-turn loop on instant deterministic tiers, terminal actions, blocks, or final turn
+            let is_instant_tier = matches!(
+                plan.tier,
+                PlanTier::Tier0Instant | PlanTier::Tier1AxGrounded
+            );
+            if is_instant_tier
+                || saw_terminal
+                || !turn_mutated
+                || blocked_steps > 0
+                || !succeeded
+                || self.interrupts.killed
+                || turn + 1 >= turns_allowed
+            {
+                break;
+            }
+            // Brief settle pause so real desktop windows update before the next Vision screenshot
+            std::thread::sleep(std::time::Duration::from_millis(120));
         }
 
         // Check for newly enabled Apply button after toggle (fixes Freefall #3731!)
@@ -282,17 +343,18 @@ impl<B: OsBackend> JustAskEngine<B> {
 
         RunSummary {
             goal: utterance.to_string(),
-            tier: plan.tier,
-            detected_lang: plan.detected_lang,
-            succeeded: succeeded && verified_steps > 0 && blocked_steps == 0,
+            tier: final_tier,
+            detected_lang,
+            succeeded: !needs_ai_model && succeeded && verified_steps > 0 && blocked_steps == 0,
+            needs_ai_model,
             verified_steps,
             blocked_steps,
             confirmation_prompts,
-            injection_detected: pi_report.detected,
+            injection_detected,
             frames_forwarded,
             timing,
-            simulated_model_ms: plan.simulated_model_ms,
-            prompt_tokens_est: plan.prompt_tokens_est,
+            simulated_model_ms,
+            prompt_tokens_est,
             actions_executed,
         }
     }

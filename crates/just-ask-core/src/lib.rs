@@ -2,6 +2,7 @@ pub mod commands;
 pub mod frame;
 pub mod json;
 pub mod memory;
+pub mod png;
 pub mod sha256;
 pub mod ui_graph;
 
@@ -173,5 +174,41 @@ mod tests {
                 amount: 5
             }
         );
+    }
+
+    #[test]
+    fn png_encoder_produces_valid_png_and_data_uri() {
+        let mut fb = FrameBuffer::blank(1280, 720, 1, 100);
+        fb.fill_rect(Rect::new(100, 100, 300, 200), [40, 120, 220]);
+        let png = super::png::encode_frame_png(&fb, 640);
+        assert!(png.len() > 64);
+        assert!(png.len() < 30_000, "expected RFC 1951 DEFLATE compression < 30KB, got {} bytes", png.len());
+        assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10], "valid PNG magic header");
+        // Verify downscaled width in IHDR chunk (bytes 16..20 big-endian)
+        let w = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
+        let h = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
+        assert_eq!(w, 640);
+        assert_eq!(h, 360);
+
+        // Verify valid RFC 1951 zlib stream using Python zlib when python3 is present
+        let tmp = std::env::temp_dir().join("just-ask-png-verify.png");
+        std::fs::write(&tmp, &png).unwrap();
+        let py = std::process::Command::new("python3")
+            .args([
+                "-c",
+                "import struct, zlib, sys; d=open(sys.argv[1],'rb').read(); assert d[:8]==b'\\x89PNG\\r\\n\\x1a\\n'; i=8; idat=b'';\n\
+while i<len(d): n=struct.unpack('>I',d[i:i+4])[0]; t=d[i+4:i+8]; c=d[i+8:i+8+n]; assert (zlib.crc32(t+c)&0xffffffff)==struct.unpack('>I',d[i+8+n:i+12+n])[0]; idat+=c if t==b'IDAT' else b''; i+=12+n\n\
+raw=zlib.decompress(idat); assert len(raw)==360*(640*3+1)",
+                tmp.to_str().unwrap(),
+            ])
+            .status();
+        let _ = std::fs::remove_file(&tmp);
+        if let Ok(st) = py {
+            assert!(st.success(), "Python zlib + CRC32 PNG verification failed!");
+        }
+
+        let uri = super::png::frame_to_data_uri(&fb, 320);
+        assert!(uri.starts_with("data:image/png;base64,"));
+        assert!(uri.len() > 120);
     }
 }

@@ -210,6 +210,7 @@ fn cmd_run(args: &[String]) {
 
     if live_os {
         let mut engine = JustAskEngine::new(NativeOsBackend::new(), mode);
+        engine.max_live_turns = 4;
         attach_provider(&mut engine, provider_spec.as_deref());
         run_and_print(&mut engine, &command);
     } else {
@@ -228,6 +229,7 @@ fn attach_provider<B: OsBackend>(engine: &mut JustAskEngine<B>, spec: Option<&st
     if let Some(s) = spec {
         match ProviderSpec::parse(s) {
             Ok(parsed) => {
+                println!("AI Brain:     {}:{} (vision={})", parsed.name, parsed.model, parsed.supports_vision);
                 engine.model = Box::new(LiveProviderBackend::single(parsed));
             }
             Err(e) => {
@@ -235,11 +237,28 @@ fn attach_provider<B: OsBackend>(engine: &mut JustAskEngine<B>, spec: Option<&st
                 std::process::exit(2);
             }
         }
+    } else if let Some(auto) = ProviderSpec::auto_detect() {
+        println!(
+            "AI Brain:     Auto-connected {}:{} (vision={}, think_off={})",
+            auto.name, auto.model, auto.supports_vision, auto.ollama_think_off
+        );
+        engine.model = Box::new(LiveProviderBackend::single(auto));
+    } else {
+        println!("AI Brain:     Tier-0/Tier-1 Instant Mode only (no LLM connected).");
+        println!("              For full Vision AI control, export GEMINI_API_KEY / GROQ_API_KEY or run `ollama serve`!");
     }
 }
 
 fn run_and_print<B: OsBackend>(engine: &mut JustAskEngine<B>, command: &str) {
     let summary = engine.handle_utterance(command);
+    if summary.needs_ai_model {
+        println!(
+            "Result: NEEDS_AI_MODEL | Lang: {} | \"{}\" requires a Vision/LLM brain.",
+            summary.detected_lang, command
+        );
+        println!("  -> Export free GEMINI_API_KEY or GROQ_API_KEY, or pass `--provider ollama:qwen2.5vl:3b`");
+        return;
+    }
     println!(
         "Result: {} | Tier: {} | Lang: {} | Verified: {} | Blocked: {} | ConfirmPrompts: {} | Overhead: {:.3} ms",
         if summary.succeeded { "SUCCESS" } else { "BLOCKED/UNVERIFIED" },
@@ -321,8 +340,8 @@ fn cmd_voice(args: &[String]) {
     }
 
     let Some(mic_backend) = detect_linux_mic_backend() else {
-        eprintln!("No Linux microphone recorder found (pw-record, parec, or arecord).");
-        eprintln!("Install one with: sudo apt install pipewire-audio-client-libraries pulseaudio-utils alsa-utils");
+        eprintln!("No Linux microphone recorder found (parec, arecord, or pw-record).");
+        eprintln!("Install one with: sudo apt install pulseaudio-utils alsa-utils");
         std::process::exit(1);
     };
 
@@ -331,13 +350,12 @@ fn cmd_voice(args: &[String]) {
         std::process::exit(1);
     });
 
-    println!("=== Just Ask Live Voice Daemon ===");
+    println!("=== Just Ask Live Voice Daemon v2.0 ===");
     println!("Mic Backend:  {}", mic_backend.as_str());
-    println!("Local ASR:    {asr_url} (lang={lang}, 100% loopback private)");
+    println!("Local ASR:    {asr_url} (lang={lang})");
     println!("Mode:         {} | Wake-word required: {}", mode.as_str(), require_wake_word);
     println!("Kill Words:   stop, ruko, bandh karo, thambo, रुको, બંધ કરો, ਰੁਕੋ");
 
-    // Wait cleanly for local ASR server to finish loading/downloading model
     for attempt in 0..90 {
         match asr.check_health() {
             Ok(st) if st == "ready" || st == "ok" => {
@@ -346,19 +364,17 @@ fn cmd_voice(args: &[String]) {
             }
             Ok(st) => {
                 if attempt == 0 || attempt % 5 == 0 {
-                    println!("ASR Status:   {st} (first-time model download/load in progress, please wait...)");
+                    println!("ASR Status:   {st} (loading ASR model, please wait...)");
                 }
                 std::thread::sleep(std::time::Duration::from_secs(2));
             }
             Err(e) => {
                 eprintln!("ASR health check error: {e}");
-                eprintln!("Make sure `just-ask-asr.service` is running: systemctl --user restart just-ask-asr.service");
+                eprintln!("Restart ASR: systemctl --user restart just-ask-asr.service");
                 std::process::exit(1);
             }
         }
     }
-
-    println!("Listening... Speak in English, Hindi, Gujarati, Punjabi, or any language! (Ctrl+C to exit)");
 
     let mut mic = LiveMicStream::start(mic_backend).unwrap_or_else(|e| {
         eprintln!("Mic start error: {e}");
@@ -368,10 +384,13 @@ fn cmd_voice(args: &[String]) {
     if sim_mode {
         let mut engine = JustAskEngine::new(SimDesktop::directory_fixture(Platform::current()), mode);
         attach_provider(&mut engine, provider_spec.as_deref());
+        println!("Listening... Speak in English, Hindi, Gujarati, Punjabi, or any language! (Ctrl+C to exit)");
         run_voice_loop(&mut mic, &asr, &mut engine, require_wake_word);
     } else {
         let mut engine = JustAskEngine::new(NativeOsBackend::new(), mode);
+        engine.max_live_turns = 4;
         attach_provider(&mut engine, provider_spec.as_deref());
+        println!("Listening... Speak in English, Hindi, Gujarati, Punjabi, or any language! (Ctrl+C to exit)");
         run_voice_loop(&mut mic, &asr, &mut engine, require_wake_word);
     }
 }
@@ -413,9 +432,13 @@ fn run_voice_loop<B: OsBackend>(
                             continue;
                         }
                         let summary = engine.handle_utterance(&cmd_text);
+                        if summary.needs_ai_model {
+                            println!("  -> NEEDS AI MODEL for open-ended request (set GEMINI_API_KEY / GROQ_API_KEY or run Ollama)");
+                            continue;
+                        }
                         println!(
                             "  -> {} | tier={} | verified={} | blocked={} | overhead={:.2}ms | actions={:?}",
-                            if summary.succeeded { "OK" } else { "BLOCKED" },
+                            if summary.succeeded { "OK" } else { "FAILED/BLOCKED" },
                             summary.tier.as_str(),
                             summary.verified_steps,
                             summary.blocked_steps,
@@ -423,7 +446,7 @@ fn run_voice_loop<B: OsBackend>(
                             summary.actions_executed
                         );
                     }
-                    Err(e) => eprintln!("[ASR warning] {e} (is local_asr_server.py running on 127.0.0.1:8178?)"),
+                    Err(e) => eprintln!("[ASR warning] {e}"),
                 }
             }
             Err(e) => {

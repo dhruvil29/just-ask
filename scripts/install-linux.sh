@@ -18,17 +18,20 @@ if [ -n "$SCRIPT_PATH" ] && [ -f "$SCRIPT_PATH" ]; then
   ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 fi
 
-# 1. Install Linux desktop, audio & Python utilities (never aborts on PPA warnings)
-echo "[1/4] Checking Linux desktop & microphone utilities..."
+# 1. Install Linux desktop, Wayland/X11 input, AT-SPI2, audio & Python utilities
+echo "[1/4] Checking Linux desktop, Wayland/X11 input & microphone utilities..."
 if command -v apt-get >/dev/null 2>&1; then
   MISSING_PKGS=()
-  for pair in "xdotool:xdotool" "xclip:xclip" "notify-send:libnotify-bin" "curl:curl" "git:git" "arecord:alsa-utils" "parec:pulseaudio-utils"; do
+  for pair in "xdotool:xdotool" "ydotool:ydotool" "wl-copy:wl-clipboard" "wtype:wtype" "grim:grim" "xclip:xclip" "notify-send:libnotify-bin" "curl:curl" "git:git" "arecord:alsa-utils" "parec:pulseaudio-utils"; do
     bin="${pair%%:*}"
     pkg="${pair##*:}"
     if ! command -v "$bin" >/dev/null 2>&1; then
       MISSING_PKGS+=("$pkg")
     fi
   done
+  if ! python3 -c "import gi; gi.require_version('Atspi', '2.0')" >/dev/null 2>&1; then
+    MISSING_PKGS+=("python3-gi" "gir1.2-atspi-2.0")
+  fi
   if ! python3 -m venv --help >/dev/null 2>&1; then
     MISSING_PKGS+=("python3-venv" "python3-pip")
   fi
@@ -37,7 +40,17 @@ if command -v apt-get >/dev/null 2>&1; then
     sudo apt-get update -qq || true
     sudo apt-get install -y "${MISSING_PKGS[@]}" || true
   else
-    echo "  -> All Linux desktop & audio utilities already installed!"
+    echo "  -> All Linux Wayland/X11 & audio utilities already installed!"
+  fi
+  # Ensure ydotoold is enabled on Wayland so real clicks/scrolls/typing work everywhere!
+  if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v ydotoold >/dev/null 2>&1; then
+    if ! groups | grep -qw input; then
+      sudo usermod -aG input "$USER" || true
+      echo "  -> Added $USER to 'input' group for Wayland ydotool (takes effect on next login or via 'newgrp input')."
+    fi
+    if ! pgrep -x ydotoold >/dev/null 2>&1; then
+      (nohup ydotoold >/dev/null 2>&1 &) || true
+    fi
   fi
 elif command -v dnf >/dev/null 2>&1; then
   sudo dnf install -y xdotool xclip libnotify curl git python3 alsa-utils pulseaudio-utils || true
@@ -116,14 +129,16 @@ fi
 chmod +x "$INSTALL_BIN_DIR/just-ask"
 echo "  -> Installed binary at: $INSTALL_BIN_DIR/just-ask"
 
-# 3. Set up privacy-locked local multilingual ASR server (127.0.0.1:8178)
-echo "[3/4] Setting up local multilingual ASR server (EN, HI, GU, PA + 99 langs)..."
+# 3. Set up privacy-locked local multilingual ASR server & AT-SPI2 helper
+echo "[3/4] Setting up local multilingual ASR server & AT-SPI2 Wayland bridge..."
 if [ -n "$ROOT_DIR" ] && [ -f "$ROOT_DIR/scripts/local_asr_server.py" ]; then
   cp "$ROOT_DIR/scripts/local_asr_server.py" "$APP_DIR/local_asr_server.py"
+  [ -f "$ROOT_DIR/scripts/linux_atspi.py" ] && cp "$ROOT_DIR/scripts/linux_atspi.py" "$APP_DIR/linux_atspi.py"
 else
   curl -fsSL "https://raw.githubusercontent.com/dhruvil29/just-ask/main/scripts/local_asr_server.py" -o "$APP_DIR/local_asr_server.py"
+  curl -fsSL "https://raw.githubusercontent.com/dhruvil29/just-ask/main/scripts/linux_atspi.py" -o "$APP_DIR/linux_atspi.py"
 fi
-chmod +x "$APP_DIR/local_asr_server.py"
+chmod +x "$APP_DIR/local_asr_server.py" "$APP_DIR/linux_atspi.py"
 
 if [ ! -d "$APP_DIR/asr-venv" ]; then
   python3 -m venv "$APP_DIR/asr-venv"
@@ -138,6 +153,7 @@ Description=Just Ask Local Multilingual ASR Server (127.0.0.1:8178)
 After=default.target
 
 [Service]
+EnvironmentFile=-%h/.config/just-ask/env
 ExecStart=${APP_DIR}/asr-venv/bin/python ${APP_DIR}/local_asr_server.py
 Restart=on-failure
 RestartSec=2
@@ -153,6 +169,7 @@ After=just-ask-asr.service graphical-session.target
 Requires=just-ask-asr.service
 
 [Service]
+EnvironmentFile=-%h/.config/just-ask/env
 ExecStart=${INSTALL_BIN_DIR}/just-ask voice --mode drive --lang auto
 Restart=on-failure
 RestartSec=3

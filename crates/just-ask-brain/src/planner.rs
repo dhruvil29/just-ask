@@ -4,7 +4,7 @@
 //! empty/XML recovery (fixing Freefall #3721 & #3722).
 
 use just_ask_core::commands::{Action, ExecutionMode, parse_action_block};
-use just_ask_core::frame::AudioCue;
+use just_ask_core::frame::{AudioCue, FrameBuffer};
 use just_ask_core::memory::RollingMemory;
 use just_ask_core::ui_graph::{ElementRole, UiGraph};
 use just_ask_safety::prompt_injection::PromptInjectionFirewall;
@@ -18,6 +18,7 @@ pub enum PlanTier {
     Tier1AxGrounded,
     Tier2System1Fast,
     Tier3System2Deliberative,
+    NeedsAiModel,
 }
 
 impl PlanTier {
@@ -28,6 +29,7 @@ impl PlanTier {
             Self::Tier1AxGrounded => "Tier-1",
             Self::Tier2System1Fast => "Sys-1",
             Self::Tier3System2Deliberative => "Sys-2",
+            Self::NeedsAiModel => "No-AI",
         }
     }
 }
@@ -39,15 +41,21 @@ pub struct PlanOutput {
     pub actions: Vec<Action>,
     pub prompt_tokens_est: usize,
     pub simulated_model_ms: u64,
+    pub needs_ai_model: bool,
 }
 
 /// Pluggable backend for System-1 (fast one-pass grounded policy) and
-/// System-2 (deliberative reasoning model: local Ollama/llama.cpp/MLX or cloud).
+/// System-2 (deliberative reasoning model: local Ollama/llama.cpp/MLX or cloud Vision).
 pub trait ModelBackend {
+    fn is_live_ai(&self) -> bool {
+        false
+    }
+
     fn system1_act(
         &self,
         goal: &str,
         ui_graph: &UiGraph,
+        frame: Option<&FrameBuffer>,
         audio_cues: &[AudioCue],
     ) -> Option<(Vec<Action>, u64)>;
 
@@ -56,12 +64,12 @@ pub trait ModelBackend {
         lean_prompt: &str,
         goal: &str,
         ui_graph: &UiGraph,
+        frame: Option<&FrameBuffer>,
         audio_cues: &[AudioCue],
     ) -> (String, u64);
 }
 
-/// Fast local deterministic/heuristic policy backend (zero-cost offline default
-/// for benchmarks, unit tests, and AX-rich Tier-C hardware).
+/// Deterministic offline backend used when no LLM/VLM provider is configured.
 pub struct LocalFastModelBackend {
     pub system1_latency_ms: u64,
     pub system2_latency_ms: u64,
@@ -70,7 +78,6 @@ pub struct LocalFastModelBackend {
 impl Default for LocalFastModelBackend {
     fn default() -> Self {
         Self {
-            // SkyCUA-9B measured 68 ms / decision; we model realistic local 85 ms fast pass
             system1_latency_ms: 85,
             system2_latency_ms: 420,
         }
@@ -82,26 +89,41 @@ impl ModelBackend for LocalFastModelBackend {
         &self,
         goal: &str,
         ui_graph: &UiGraph,
+        _frame: Option<&FrameBuffer>,
         audio_cues: &[AudioCue],
     ) -> Option<(Vec<Action>, u64)> {
         let lower = goal.to_lowercase();
 
-        // Full-duplex Audio-Visual cue reaction (beats Freefall's 3.3/1000 Arena A/V score!)
-        if !audio_cues.is_empty() && (lower.contains("hear") || lower.contains("sound") || lower.contains("audio") || lower.contains("cue") || lower.contains("say")) {
+        // Full-duplex Audio-Visual cue reaction
+        if !audio_cues.is_empty()
+            && (lower.contains("hear")
+                || lower.contains("sound")
+                || lower.contains("audio")
+                || lower.contains("cue")
+                || lower.contains("say"))
+        {
             let latest = audio_cues.last()?;
             if let Some((el, _)) = ui_graph.resolve_target(&latest.transcript_or_label, None) {
                 return Some((vec![Action::ElPress { id: el.id }], self.system1_latency_ms));
             }
             return Some((
                 vec![Action::Say {
-                    text: format!("Heard audio cue from {}: {}", latest.source, latest.transcript_or_label),
+                    text: format!(
+                        "Heard audio cue from {}: {}",
+                        latest.source, latest.transcript_or_label
+                    ),
                 }],
                 self.system1_latency_ms,
             ));
         }
 
         // Question answering directly from visible UI state
-        if lower.starts_with("what ") || lower.starts_with("where ") || lower.contains("status") || lower.contains("kya hai") || lower.contains("shu che") {
+        if lower.starts_with("what ")
+            || lower.starts_with("where ")
+            || lower.contains("status")
+            || lower.contains("kya hai")
+            || lower.contains("shu che")
+        {
             let summary = ui_graph
                 .elements
                 .iter()
@@ -128,11 +150,11 @@ impl ModelBackend for LocalFastModelBackend {
         _lean_prompt: &str,
         goal: &str,
         ui_graph: &UiGraph,
+        _frame: Option<&FrameBuffer>,
         audio_cues: &[AudioCue],
     ) -> (String, u64) {
         let lower = goal.to_lowercase();
 
-        // Audio-visual multi-step fallback
         if let Some(cue) = audio_cues.last() {
             if let Some((el, _)) = ui_graph.resolve_target(&cue.transcript_or_label, None) {
                 return (
@@ -142,7 +164,6 @@ impl ModelBackend for LocalFastModelBackend {
             }
         }
 
-        // Deliberative fallback for finding/clicking any mentioned label
         for el in &ui_graph.elements {
             if el.visible && el.enabled && !el.is_secure {
                 let name = el.effective_name().to_lowercase();
@@ -155,10 +176,8 @@ impl ModelBackend for LocalFastModelBackend {
             }
         }
 
-        (
-            format!("say \"Completed analysis for: {}\"\ndone \"ok\"", goal.replace('"', "'")),
-            self.system2_latency_ms,
-        )
+        // Return empty so caller honestly reports NeedsAiModel instead of fake success!
+        (String::new(), 0)
     }
 }
 
@@ -321,6 +340,7 @@ pub fn plan_for_goal(
     goal: &str,
     mode: ExecutionMode,
     ui_graph: &UiGraph,
+    frame: Option<&FrameBuffer>,
     instant_ctx: &InstantContext,
     memory: &RollingMemory,
     audio_cues: &[AudioCue],
@@ -337,6 +357,7 @@ pub fn plan_for_goal(
             actions: m.steps.clone(),
             prompt_tokens_est: 0,
             simulated_model_ms: 0,
+            needs_ai_model: false,
         };
     }
 
@@ -358,6 +379,7 @@ pub fn plan_for_goal(
             actions: vec![resolved],
             prompt_tokens_est: 0,
             simulated_model_ms: 0,
+            needs_ai_model: false,
         };
     }
 
@@ -369,11 +391,12 @@ pub fn plan_for_goal(
             actions,
             prompt_tokens_est: 0,
             simulated_model_ms: 0,
+            needs_ai_model: false,
         };
     }
 
-    // 4. Tier-2 System-1 Fast One-Pass Policy (68-150 ms)
-    if let Some((actions, ms)) = backend.system1_act(goal, ui_graph, audio_cues) {
+    // 4. Tier-2 System-1 Fast One-Pass Policy (multimodal vision + AX)
+    if let Some((actions, ms)) = backend.system1_act(goal, ui_graph, frame, audio_cues) {
         if !actions.is_empty() {
             return PlanOutput {
                 tier: PlanTier::Tier2System1Fast,
@@ -381,20 +404,37 @@ pub fn plan_for_goal(
                 actions,
                 prompt_tokens_est: 180,
                 simulated_model_ms: ms,
+                needs_ai_model: false,
             };
         }
     }
 
-    // 5. Tier-3 System-2 Deliberative Planner with Lean Prompt (~380 tokens) & XML/Empty recovery
+    // 5. Tier-3 System-2 Deliberative Planner with Lean Prompt (~180-380 tokens) & XML/Empty recovery
     let (lean_prompt, tokens) =
         build_lean_prompt(goal, lang, mode, ui_graph, memory, audio_cues, firewall);
-    let (raw_reply, ms) = backend.system2_plan(&lean_prompt, goal, ui_graph, audio_cues);
-    let mut actions = parse_action_block(&raw_reply);
+    let (raw_reply, ms) = backend.system2_plan(&lean_prompt, goal, ui_graph, frame, audio_cues);
+    let actions = parse_action_block(&raw_reply);
     if actions.is_empty() {
-        // Resilient recovery from empty reasoning-model reply (fixes Freefall #3722!)
-        actions.push(Action::Say {
-            text: format!("Ready to assist with: {goal}"),
-        });
+        if !backend.is_live_ai() {
+            return PlanOutput {
+                tier: PlanTier::NeedsAiModel,
+                detected_lang: lang,
+                actions: Vec::new(),
+                prompt_tokens_est: tokens,
+                simulated_model_ms: 0,
+                needs_ai_model: true,
+            };
+        }
+        return PlanOutput {
+            tier: PlanTier::Tier3System2Deliberative,
+            detected_lang: lang,
+            actions: vec![Action::Say {
+                text: format!("No action planned for: {goal}"),
+            }],
+            prompt_tokens_est: tokens,
+            simulated_model_ms: ms,
+            needs_ai_model: false,
+        };
     }
     PlanOutput {
         tier: PlanTier::Tier3System2Deliberative,
@@ -402,5 +442,6 @@ pub fn plan_for_goal(
         actions,
         prompt_tokens_est: tokens,
         simulated_model_ms: ms,
+        needs_ai_model: false,
     }
 }
