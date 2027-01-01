@@ -176,11 +176,18 @@ impl LocalAsrClient {
         let body = payload.to_json_string();
 
         let t0 = Instant::now();
-        let resp_body = post_loopback_json(&self.endpoint_url, &body)?;
+        let (status, resp_body) = post_loopback_json(&self.endpoint_url, &body)?;
         let asr_latency_ms = t0.elapsed().as_millis() as u64;
 
         let parsed = JsonValue::parse(&resp_body)
-            .map_err(|e| format!("invalid local ASR JSON: {e}"))?;
+            .map_err(|e| format!("invalid local ASR JSON (HTTP {status}): {e} | body='{resp_body}'"))?;
+        if status >= 400 {
+            let err_msg = parsed
+                .get("error")
+                .and_then(JsonValue::as_str)
+                .unwrap_or(&resp_body);
+            return Err(format!("ASR HTTP {status}: {err_msg}"));
+        }
         let text = parsed
             .get("text")
             .and_then(JsonValue::as_str)
@@ -201,6 +208,34 @@ impl LocalAsrClient {
             asr_latency_ms,
         })
     }
+
+    /// Queries `GET /health` on the local loopback ASR server (`ready`, `loading`, or `error`).
+    pub fn check_health(&self) -> Result<String, String> {
+        let rest = self.endpoint_url.strip_prefix("http://").ok_or("expected http://")?;
+        let host_port = rest.split('/').next().unwrap_or("127.0.0.1:8178");
+        let mut stream = TcpStream::connect(host_port)
+            .map_err(|e| format!("ASR server not reachable on {host_port}: {e}"))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let req = format!("GET /health HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).map_err(|e| e.to_string())?;
+        let (_, body) = raw
+            .split_once("\r\n\r\n")
+            .or_else(|| raw.split_once("\n\n"))
+            .ok_or("empty /health response")?;
+        let parsed = JsonValue::parse(body).map_err(|e| format!("bad /health JSON: {e}"))?;
+        let status = parsed
+            .get("status")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("ok")
+            .to_string();
+        if status == "error" {
+            let err = parsed.get("error").and_then(JsonValue::as_str).unwrap_or("unknown");
+            return Err(format!("ASR server error: {err}"));
+        }
+        Ok(status)
+    }
 }
 
 fn is_loopback(url: &str) -> bool {
@@ -210,7 +245,7 @@ fn is_loopback(url: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "[::1]")
 }
 
-fn post_loopback_json(url: &str, body: &str) -> Result<String, String> {
+fn post_loopback_json(url: &str, body: &str) -> Result<(u16, String), String> {
     let rest = url.strip_prefix("http://").ok_or("expected http:// loopback URL")?;
     let (host_port, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
@@ -218,7 +253,7 @@ fn post_loopback_json(url: &str, body: &str) -> Result<String, String> {
     };
     let mut stream = TcpStream::connect(host_port)
         .map_err(|e| format!("local ASR server unreachable at {host_port}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
     let req = format!(
@@ -228,9 +263,18 @@ fn post_loopback_json(url: &str, body: &str) -> Result<String, String> {
     );
     stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
     let mut raw = String::new();
-    stream.read_to_string(&mut raw).map_err(|e| e.to_string())?;
-    let (_, resp_body) = raw.split_once("\r\n\r\n").ok_or("malformed ASR HTTP response")?;
-    Ok(resp_body.to_string())
+    stream.read_to_string(&mut raw).map_err(|e| format!("ASR read timeout/error: {e}"))?;
+    let (head, resp_body) = raw
+        .split_once("\r\n\r\n")
+        .or_else(|| raw.split_once("\n\n"))
+        .ok_or_else(|| format!("empty/truncated ASR HTTP response (len={})", raw.len()))?;
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(200);
+    Ok((status, resp_body.to_string()))
 }
 
 fn base64_encode(input: &[u8]) -> String {

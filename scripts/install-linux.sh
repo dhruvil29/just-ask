@@ -80,27 +80,35 @@ ensure_modern_rust() {
   fi
 }
 
-echo "  -> Checking for prebuilt Linux x86_64 release binary..."
-if curl -fsSL "$RELEASE_URL" -o /tmp/just-ask-linux.tar.gz 2>/dev/null; then
-  tar -xzf /tmp/just-ask-linux.tar.gz -C "$INSTALL_BIN_DIR"
-  rm -f /tmp/just-ask-linux.tar.gz
+if [ -n "$ROOT_DIR" ] && [ -f "$ROOT_DIR/Cargo.toml" ]; then
+  echo "  -> Building latest optimized binary from local checkout ($ROOT_DIR)..."
+  ensure_modern_rust
+  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --release --bin just-ask
+  cp "$ROOT_DIR/target/release/just-ask" "$INSTALL_BIN_DIR/just-ask"
   INSTALLED_BIN=1
-  echo "  -> Downloaded prebuilt binary!"
 fi
 
 if [ "$INSTALLED_BIN" -eq 0 ]; then
-  echo "  -> Building optimized binary from source (takes ~15s)..."
-  ensure_modern_rust
-  if [ -z "$ROOT_DIR" ] || [ ! -f "$ROOT_DIR/Cargo.toml" ]; then
-    SRC_DIR="${APP_DIR}/src"
-    if [ -d "$SRC_DIR/.git" ]; then
-      git -C "$SRC_DIR" pull --ff-only
-    else
-      rm -rf "$SRC_DIR"
-      git clone --depth 1 https://github.com/dhruvil29/just-ask.git "$SRC_DIR"
-    fi
-    ROOT_DIR="$SRC_DIR"
+  echo "  -> Checking for prebuilt Linux x86_64 release binary..."
+  if curl -fsSL "$RELEASE_URL" -o /tmp/just-ask-linux.tar.gz 2>/dev/null; then
+    tar -xzf /tmp/just-ask-linux.tar.gz -C "$INSTALL_BIN_DIR"
+    rm -f /tmp/just-ask-linux.tar.gz
+    INSTALLED_BIN=1
+    echo "  -> Downloaded prebuilt binary!"
   fi
+fi
+
+if [ "$INSTALLED_BIN" -eq 0 ]; then
+  echo "  -> Building optimized binary from GitHub source (takes ~15s)..."
+  ensure_modern_rust
+  SRC_DIR="${APP_DIR}/src"
+  if [ -d "$SRC_DIR/.git" ]; then
+    git -C "$SRC_DIR" pull --ff-only
+  else
+    rm -rf "$SRC_DIR"
+    git clone --depth 1 https://github.com/dhruvil29/just-ask.git "$SRC_DIR"
+  fi
+  ROOT_DIR="$SRC_DIR"
   cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --release --bin just-ask
   cp "$ROOT_DIR/target/release/just-ask" "$INSTALL_BIN_DIR/just-ask"
   INSTALLED_BIN=1
@@ -155,8 +163,9 @@ EOF
 
 if command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
   systemctl --user daemon-reload
-  systemctl --user enable --now just-ask-asr.service || true
-  echo "  -> Started just-ask-asr.service (listening on 127.0.0.1:8178)"
+  systemctl --user enable just-ask-asr.service || true
+  systemctl --user restart just-ask-asr.service || true
+  echo "  -> Restarted just-ask-asr.service (listening on 127.0.0.1:8178)"
 fi
 
 if ! grep -q '\.local/bin' "${HOME}/.bashrc" 2>/dev/null; then

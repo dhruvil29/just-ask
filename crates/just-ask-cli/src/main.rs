@@ -336,6 +336,28 @@ fn cmd_voice(args: &[String]) {
     println!("Local ASR:    {asr_url} (lang={lang}, 100% loopback private)");
     println!("Mode:         {} | Wake-word required: {}", mode.as_str(), require_wake_word);
     println!("Kill Words:   stop, ruko, bandh karo, thambo, रुको, બંધ કરો, ਰੁਕੋ");
+
+    // Wait cleanly for local ASR server to finish loading/downloading model
+    for attempt in 0..90 {
+        match asr.check_health() {
+            Ok(st) if st == "ready" || st == "ok" => {
+                println!("ASR Status:   READY!");
+                break;
+            }
+            Ok(st) => {
+                if attempt == 0 || attempt % 5 == 0 {
+                    println!("ASR Status:   {st} (first-time model download/load in progress, please wait...)");
+                }
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+            Err(e) => {
+                eprintln!("ASR health check error: {e}");
+                eprintln!("Make sure `just-ask-asr.service` is running: systemctl --user restart just-ask-asr.service");
+                std::process::exit(1);
+            }
+        }
+    }
+
     println!("Listening... Speak in English, Hindi, Gujarati, Punjabi, or any language! (Ctrl+C to exit)");
 
     let mut mic = LiveMicStream::start(mic_backend).unwrap_or_else(|e| {
