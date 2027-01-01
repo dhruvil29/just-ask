@@ -77,9 +77,11 @@ def candidate_backends() -> list[tuple[str, str]]:
 def load_model_background() -> None:
     global _MODEL, _MODEL_STATE, _MODEL_ERROR
     try:
+        import numpy as np
         from faster_whisper import WhisperModel
 
         threads = max(4, min(12, os.cpu_count() or 4))
+        warmup_audio = np.zeros(3200, dtype=np.float32)
         last_exc: Exception | None = None
         for dev, compute in candidate_backends():
             try:
@@ -94,12 +96,22 @@ def load_model_background() -> None:
                     cpu_threads=threads,
                     num_workers=1,
                 )
+                # Force lazy CUDA/cuBLAS/cuDNN dynamic library loading right now during startup!
+                segs, _ = m.transcribe(
+                    warmup_audio,
+                    beam_size=1,
+                    best_of=1,
+                    without_timestamps=True,
+                    vad_filter=False,
+                )
+                for _ in segs:
+                    pass
                 with _MODEL_LOCK:
                     _MODEL = m
                     _MODEL_STATE = "ready"
                     _MODEL_ERROR = ""
                 print(
-                    f"[Just Ask ASR] Model READY on http://127.0.0.1:8178 ({dev}/{compute})!",
+                    f"[Just Ask ASR] Model READY & warmed up on http://127.0.0.1:8178 ({dev}/{compute})!",
                     flush=True,
                 )
                 return
