@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 # Just Ask — Complete One-Time Setup for Linux Laptops (Pop!_OS / Ubuntu / Debian / Fedora / Arch)
-# Works both via `curl -fsSL ... | bash` AND from a local git clone!
 set -euo pipefail
 
 echo "============================================================"
@@ -12,7 +11,6 @@ APP_DIR="${HOME}/.local/share/just-ask"
 SYSTEMD_DIR="${HOME}/.config/systemd/user"
 mkdir -p "$INSTALL_BIN_DIR" "$APP_DIR" "$SYSTEMD_DIR"
 
-# Safe resolution even when piped via `curl ... | bash` (where BASH_SOURCE is empty)
 SCRIPT_PATH="${BASH_SOURCE[0]:-}"
 ROOT_DIR=""
 if [ -n "$SCRIPT_PATH" ] && [ -f "$SCRIPT_PATH" ]; then
@@ -20,17 +18,31 @@ if [ -n "$SCRIPT_PATH" ] && [ -f "$SCRIPT_PATH" ]; then
   ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 fi
 
-# 1. Install Linux desktop, audio & Python utilities
-echo "[1/4] Installing Linux desktop & microphone utilities..."
+# 1. Install Linux desktop, audio & Python utilities (never aborts on PPA warnings)
+echo "[1/4] Checking Linux desktop & microphone utilities..."
 if command -v apt-get >/dev/null 2>&1; then
-  sudo apt-get update -qq
-  sudo apt-get install -y -qq \
-    xdotool xclip libnotify-bin imagemagick curl git \
-    python3-venv python3-pip alsa-utils pulseaudio-utils || true
+  MISSING_PKGS=()
+  for pair in "xdotool:xdotool" "xclip:xclip" "notify-send:libnotify-bin" "curl:curl" "git:git" "arecord:alsa-utils" "parec:pulseaudio-utils"; do
+    bin="${pair%%:*}"
+    pkg="${pair##*:}"
+    if ! command -v "$bin" >/dev/null 2>&1; then
+      MISSING_PKGS+=("$pkg")
+    fi
+  done
+  if ! python3 -m venv --help >/dev/null 2>&1; then
+    MISSING_PKGS+=("python3-venv" "python3-pip")
+  fi
+  if [ "${#MISSING_PKGS[@]}" -gt 0 ]; then
+    echo "  -> Installing missing packages: ${MISSING_PKGS[*]}"
+    sudo apt-get update -qq || true
+    sudo apt-get install -y "${MISSING_PKGS[@]}" || true
+  else
+    echo "  -> All Linux desktop & audio utilities already installed!"
+  fi
 elif command -v dnf >/dev/null 2>&1; then
-  sudo dnf install -y xdotool xclip libnotify ImageMagick curl git python3 alsa-utils pulseaudio-utils || true
+  sudo dnf install -y xdotool xclip libnotify curl git python3 alsa-utils pulseaudio-utils || true
 elif command -v pacman >/dev/null 2>&1; then
-  sudo pacman -Sy --noconfirm xdotool xclip libnotify imagemagick curl git python alsa-utils libpulse || true
+  sudo pacman -Sy --noconfirm xdotool xclip libnotify curl git python alsa-utils libpulse || true
 fi
 
 # 2. Install `just-ask` binary (prebuilt GitHub Release -> local source -> auto-clone & build)
@@ -38,27 +50,48 @@ echo "[2/4] Installing Just Ask binary..."
 RELEASE_URL="https://github.com/dhruvil29/just-ask/releases/latest/download/just-ask-linux-x86_64.tar.gz"
 INSTALLED_BIN=0
 
-if [ -n "$ROOT_DIR" ] && [ -f "$ROOT_DIR/Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
-  echo "  -> Building optimized release binary from local checkout..."
-  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --release --bin just-ask
-  cp "$ROOT_DIR/target/release/just-ask" "$INSTALL_BIN_DIR/just-ask"
-  INSTALLED_BIN=1
-fi
-
-if [ "$INSTALLED_BIN" -eq 0 ]; then
-  echo "  -> Checking for prebuilt Linux x86_64 release binary..."
-  if curl -fsSL "$RELEASE_URL" -o /tmp/just-ask-linux.tar.gz 2>/dev/null; then
-    tar -xzf /tmp/just-ask-linux.tar.gz -C "$INSTALL_BIN_DIR"
-    rm -f /tmp/just-ask-linux.tar.gz
-    INSTALLED_BIN=1
+ensure_modern_rust() {
+  if [ -f "${HOME}/.cargo/env" ]; then
+    # shellcheck source=/dev/null
+    source "${HOME}/.cargo/env"
+  fi
+  local need_rustup=0
+  if ! command -v cargo >/dev/null 2>&1; then
+    need_rustup=1
   else
-    echo "  -> Prebuilt release not ready yet; building from GitHub source (takes ~15s)..."
-    if ! command -v cargo >/dev/null 2>&1; then
-      echo "  -> Installing Rust toolchain (rustup)..."
+    local ver
+    ver="$(rustc --version 2>/dev/null | awk '{print $2}')"
+    local minor
+    minor="$(echo "$ver" | cut -d. -f2)"
+    if [ -n "$minor" ] && [ "$minor" -lt 85 ]; then
+      echo "  -> Detected older rustc ($ver); installing modern Rust stable via rustup..."
+      need_rustup=1
+    fi
+  fi
+  if [ "$need_rustup" -eq 1 ]; then
+    if command -v rustup >/dev/null 2>&1; then
+      rustup update stable
+      rustup default stable
+    else
       curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
       # shellcheck source=/dev/null
       source "${HOME}/.cargo/env"
     fi
+  fi
+}
+
+echo "  -> Checking for prebuilt Linux x86_64 release binary..."
+if curl -fsSL "$RELEASE_URL" -o /tmp/just-ask-linux.tar.gz 2>/dev/null; then
+  tar -xzf /tmp/just-ask-linux.tar.gz -C "$INSTALL_BIN_DIR"
+  rm -f /tmp/just-ask-linux.tar.gz
+  INSTALLED_BIN=1
+  echo "  -> Downloaded prebuilt binary!"
+fi
+
+if [ "$INSTALLED_BIN" -eq 0 ]; then
+  echo "  -> Building optimized binary from source (takes ~15s)..."
+  ensure_modern_rust
+  if [ -z "$ROOT_DIR" ] || [ ! -f "$ROOT_DIR/Cargo.toml" ]; then
     SRC_DIR="${APP_DIR}/src"
     if [ -d "$SRC_DIR/.git" ]; then
       git -C "$SRC_DIR" pull --ff-only
@@ -66,13 +99,14 @@ if [ "$INSTALLED_BIN" -eq 0 ]; then
       rm -rf "$SRC_DIR"
       git clone --depth 1 https://github.com/dhruvil29/just-ask.git "$SRC_DIR"
     fi
-    cargo build --manifest-path "$SRC_DIR/Cargo.toml" --release --bin just-ask
-    cp "$SRC_DIR/target/release/just-ask" "$INSTALL_BIN_DIR/just-ask"
     ROOT_DIR="$SRC_DIR"
-    INSTALLED_BIN=1
   fi
+  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --release --bin just-ask
+  cp "$ROOT_DIR/target/release/just-ask" "$INSTALL_BIN_DIR/just-ask"
+  INSTALLED_BIN=1
 fi
 chmod +x "$INSTALL_BIN_DIR/just-ask"
+echo "  -> Installed binary at: $INSTALL_BIN_DIR/just-ask"
 
 # 3. Set up privacy-locked local multilingual ASR server (127.0.0.1:8178)
 echo "[3/4] Setting up local multilingual ASR server (EN, HI, GU, PA + 99 langs)..."
@@ -121,11 +155,10 @@ EOF
 
 if command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
   systemctl --user daemon-reload
-  systemctl --user enable --now just-ask-asr.service
+  systemctl --user enable --now just-ask-asr.service || true
   echo "  -> Started just-ask-asr.service (listening on 127.0.0.1:8178)"
 fi
 
-# Ensure ~/.local/bin is in PATH for future shells
 if ! grep -q '\.local/bin' "${HOME}/.bashrc" 2>/dev/null; then
   echo 'export PATH="$HOME/.local/bin:$PATH"' >> "${HOME}/.bashrc"
 fi
@@ -135,9 +168,10 @@ echo ""
 "$INSTALL_BIN_DIR/just-ask" setup
 echo ""
 echo "============================================================"
-echo "  Just Ask is installed and ready on your Linux laptop!"
-echo "  First run:  export PATH=\"\$HOME/.local/bin:\$PATH\""
-echo "  Check ASR:  curl -s http://127.0.0.1:8178/health"
-echo "  Verify:     just-ask doctor && just-ask bench"
-echo "  Speak now:  just-ask voice --mode drive --lang auto"
+echo "  SUCCESS! Just Ask is installed on your Linux laptop!"
+echo "  Run these next:"
+echo "    export PATH=\"\$HOME/.local/bin:\$PATH\""
+echo "    curl -s http://127.0.0.1:8178/health; echo"
+echo "    just-ask doctor && just-ask bench"
+echo "    just-ask voice --mode drive --lang auto"
 echo "============================================================"
