@@ -47,13 +47,17 @@ if command -v apt-get >/dev/null 2>&1; then
   else
     echo "  -> All Linux Wayland/X11 & audio utilities already installed!"
   fi
-  # Ensure ydotoold is enabled on Wayland so real clicks/scrolls/typing work everywhere!
-  if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v ydotoold >/dev/null 2>&1; then
+  # Configure /dev/uinput permissions so ydotool works IMMEDIATELY on Pop!_OS Wayland!
+  if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v ydotool >/dev/null 2>&1; then
     if ! groups | grep -qw input; then
       sudo usermod -aG input "$USER" || true
-      echo "  -> Added $USER to 'input' group for Wayland ydotool (takes effect on next login or via 'newgrp input')."
     fi
-    if ! pgrep -x ydotoold >/dev/null 2>&1; then
+    echo 'KERNEL=="uinput", MODE="0666", GROUP="input", OPTIONS+="static_node=uinput"' | sudo tee /etc/udev/rules.d/80-just-ask-uinput.rules >/dev/null || true
+    sudo modprobe uinput 2>/dev/null || true
+    sudo udevadm control --reload-rules 2>/dev/null || true
+    sudo udevadm trigger /dev/uinput 2>/dev/null || true
+    [ -e /dev/uinput ] && sudo chmod 0666 /dev/uinput 2>/dev/null || true
+    if command -v ydotoold >/dev/null 2>&1 && ! pgrep -x ydotoold >/dev/null 2>&1; then
       (nohup ydotoold >/dev/null 2>&1 &) || true
     fi
   fi

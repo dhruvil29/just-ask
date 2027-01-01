@@ -262,13 +262,105 @@ def png_to_ppm_downscaled(png_path: str, ppm_path: str, max_width: int = 640) ->
         return False
 
 
+def atspi_interact(action: str, target_id: int, text: str = "") -> dict:
+    """Directly presses or types into an AT-SPI2 element on Wayland/X11 with ZERO root or uinput!"""
+    try:
+        import gi
+
+        gi.require_version("Atspi", "2.0")
+        from gi.repository import Atspi
+    except Exception as exc:
+        return {"ok": False, "error": f"AT-SPI2 unavailable: {exc}"}
+
+    desktop = Atspi.get_desktop(0)
+    active_win = None
+    for i in range(desktop.get_child_count()):
+        app = desktop.get_child_at_index(i)
+        if not app:
+            continue
+        for j in range(app.get_child_count()):
+            win = app.get_child_at_index(j)
+            if not win:
+                continue
+            try:
+                if win.get_state_set().contains(Atspi.StateType.ACTIVE):
+                    active_win = win
+                    break
+            except Exception:
+                continue
+        if active_win is not None:
+            break
+    if active_win is None:
+        return {"ok": False, "error": "no active window"}
+
+    queue = [active_win]
+    visited = 0
+    seen_id = 0
+    target_node = None
+    while queue and seen_id < MAX_ELEMENTS and visited < 500:
+        node = queue.pop(0)
+        visited += 1
+        try:
+            role_name = (node.get_role_name() or "").lower()
+            name = (node.get_name() or "").strip()
+            ss = node.get_state_set()
+            visible = ss.contains(Atspi.StateType.SHOWING) and ss.contains(Atspi.StateType.VISIBLE)
+            if visible and role_name in INTERACTIVE_ROLES and (name or role_name in ("text", "entry", "password text")):
+                seen_id += 1
+                if seen_id == target_id:
+                    target_node = node
+                    break
+            for c_idx in range(min(node.get_child_count(), 64)):
+                child = node.get_child_at_index(c_idx)
+                if child:
+                    queue.append(child)
+        except Exception:
+            continue
+
+    if target_node is None:
+        return {"ok": False, "error": f"element #{target_id} not found"}
+
+    try:
+        if action == "press":
+            act = target_node.get_action_iface()
+            if act and act.get_n_actions() > 0:
+                ok = bool(act.do_action(0))
+                return {"ok": ok, "detail": f"atspi do_action(0) on #{target_id}"}
+            return {"ok": False, "error": "no AT-SPI2 action interface"}
+        elif action == "type":
+            comp = target_node.get_component_iface()
+            if comp:
+                try:
+                    comp.grab_focus()
+                except Exception:
+                    pass
+            ed = target_node.get_editable_text_iface()
+            if ed:
+                ok = bool(ed.set_text_contents(text))
+                if not ok:
+                    ok = bool(ed.insert_text(0, text, len(text)))
+                return {"ok": ok, "detail": f"atspi editable_text on #{target_id}"}
+            return {"ok": False, "error": "no AT-SPI2 editable text interface"}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": False, "error": "unsupported action"}
+
+
 def main() -> None:
     if len(sys.argv) < 2:
-        print(json.dumps({"ok": False, "error": "usage: linux_atspi.py snapshot|screenshot|screenshot_ppm <path>"}))
+        print(json.dumps({"ok": False, "error": "usage: linux_atspi.py snapshot|press|type|screenshot|screenshot_ppm ..."}))
         sys.exit(1)
     cmd = sys.argv[1]
     if cmd == "snapshot":
         print(json.dumps(collect_atspi_snapshot(), ensure_ascii=False))
+    elif cmd == "press" and len(sys.argv) >= 3:
+        res = atspi_interact("press", int(sys.argv[2]))
+        print(json.dumps(res, ensure_ascii=False))
+        sys.exit(0 if res.get("ok") else 1)
+    elif cmd == "type" and len(sys.argv) >= 4:
+        res = atspi_interact("type", int(sys.argv[2]), sys.argv[3])
+        print(json.dumps(res, ensure_ascii=False))
+        sys.exit(0 if res.get("ok") else 1)
     elif cmd == "screenshot" and len(sys.argv) >= 3:
         ok = capture_wayland_or_x11_screenshot(sys.argv[2])
         print(json.dumps({"ok": ok, "path": sys.argv[2]}))

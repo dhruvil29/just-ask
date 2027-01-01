@@ -295,73 +295,118 @@ impl NativeOsBackend {
         (app, pid, title)
     }
 
+    fn linux_atspi_action(&self, args: &[&str]) -> bool {
+        let Some(helper) = Self::locate_atspi_helper() else {
+            return false;
+        };
+        let py = if std::path::Path::new("/usr/bin/python3").is_file() {
+            "/usr/bin/python3"
+        } else {
+            "python3"
+        };
+        Command::new(py)
+            .arg(&helper)
+            .args(args)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
+    fn linux_move_xy(&self, x: i32, y: i32, is_wayland: bool) -> ActionResult {
+        if is_wayland && cmd_available("ydotool") {
+            let res = if is_ydotool_v0() {
+                // Ubuntu/Pop!_OS ydotool 0.1.8 uses relative mousemove: reset to (0,0) then move +(x,y)
+                let _ = run_status("ydotool", &["mousemove", "--", "-5000", "-5000"]);
+                run_status("ydotool", &["mousemove", "--", &x.to_string(), &y.to_string()])
+            } else {
+                run_status("ydotool", &["mousemove", "--absolute", "-x", &x.to_string(), "-y", &y.to_string()])
+            };
+            if !matches!(res, ActionResult::Refused { .. }) {
+                return res;
+            }
+        }
+        if cmd_available("xdotool") {
+            return run_status("xdotool", &["mousemove", &x.to_string(), &y.to_string()]);
+        }
+        ActionResult::Refused {
+            reason: "Wayland mousemove requires uinput access for ydotool (re-run scripts/install-linux.sh)".into(),
+        }
+    }
+
     fn linux_click_xy(&self, x: i32, y: i32, right: bool, is_wayland: bool) -> ActionResult {
         if is_wayland && cmd_available("ydotool") {
-            let btn = if right { "0xC1" } else { "0xC0" };
-            let m = run_status("ydotool", &["mousemove", "--absolute", "-x", &x.to_string(), "-y", &y.to_string()]);
-            if matches!(m, ActionResult::Refused { .. }) {
-                return m;
+            let m = self.linux_move_xy(x, y, true);
+            if !matches!(m, ActionResult::Refused { .. }) {
+                let c = if is_ydotool_v0() {
+                    run_status("ydotool", &["click", if right { "2" } else { "1" }])
+                } else {
+                    run_status("ydotool", &["click", if right { "0xC1" } else { "0xC0" }])
+                };
+                if !matches!(c, ActionResult::Refused { .. }) {
+                    return c;
+                }
             }
-            run_status("ydotool", &["click", btn])
-        } else if !is_wayland && cmd_available("xdotool") {
+        }
+        if cmd_available("xdotool") {
             let btn = if right { "3" } else { "1" };
-            run_status("xdotool", &["mousemove", &x.to_string(), &y.to_string(), "click", btn])
-        } else {
-            ActionResult::Refused {
-                reason: "Wayland input requires `ydotool` + `ydotoold` running (run `just-ask doctor` for setup)".into(),
-            }
+            return run_status("xdotool", &["mousemove", &x.to_string(), &y.to_string(), "click", btn]);
+        }
+        ActionResult::Refused {
+            reason: "Wayland click requires /dev/uinput access for ydotool (re-run scripts/install-linux.sh)".into(),
         }
     }
 
     fn linux_type_text(&self, text: &str, is_wayland: bool) -> ActionResult {
         if is_wayland {
             if cmd_available("wtype") {
-                return run_status("wtype", &[text]);
-            }
-            if cmd_available("ydotool") && text.is_ascii() {
-                return run_status("ydotool", &["type", "--key-delay", "2", text]);
-            }
-            if cmd_available("wl-copy") && cmd_available("ydotool") {
-                if copy_to_clipboard("wl-copy", &[], text) {
-                    // Ctrl+V via ydotool keycodes (29=LeftCtrl, 47=V)
-                    return run_status("ydotool", &["key", "29:1", "47:1", "47:0", "29:0"]);
+                let r = run_status("wtype", &[text]);
+                if !matches!(r, ActionResult::Refused { .. }) {
+                    return r;
                 }
             }
-            return ActionResult::Refused {
-                reason: "Wayland typing requires `wtype` or `ydotool` + `wl-copy`".into(),
-            };
-        }
-        if !text.is_ascii() && cmd_available("xclip") {
-            if copy_to_clipboard("xclip", &["-selection", "clipboard"], text) {
-                return run_status("xdotool", &["key", "--clearmodifiers", "ctrl+v"]);
+            if cmd_available("ydotool") && text.is_ascii() {
+                let r = run_status("ydotool", &["type", "--key-delay", "2", text]);
+                if !matches!(r, ActionResult::Refused { .. }) {
+                    return r;
+                }
+            }
+            if cmd_available("wl-copy") && cmd_available("ydotool") && copy_to_clipboard("wl-copy", &[], text) {
+                let r = if is_ydotool_v0() {
+                    run_status("ydotool", &["key", "ctrl+v"])
+                } else {
+                    run_status("ydotool", &["key", "29:1", "47:1", "47:0", "29:0"])
+                };
+                if !matches!(r, ActionResult::Refused { .. }) {
+                    return r;
+                }
             }
         }
-        run_status("xdotool", &["type", "--clearmodifiers", "--delay", "1", text])
+        if !text.is_ascii() && cmd_available("xclip") && copy_to_clipboard("xclip", &["-selection", "clipboard"], text) {
+            return run_status("xdotool", &["key", "--clearmodifiers", "ctrl+v"]);
+        }
+        if cmd_available("xdotool") {
+            return run_status("xdotool", &["type", "--clearmodifiers", "--delay", "1", text]);
+        }
+        ActionResult::Refused {
+            reason: "Wayland typing requires `wtype` or `ydotool`".into(),
+        }
     }
 
     fn linux_execute(&mut self, action: &Action) -> ActionResult {
         let is_wayland = std::env::var("WAYLAND_DISPLAY").is_ok_and(|s| !s.is_empty());
         match action {
-            Action::Move { x, y } => {
-                if is_wayland && cmd_available("ydotool") {
-                    run_status("ydotool", &["mousemove", "--absolute", "-x", &x.to_string(), "-y", &y.to_string()])
-                } else {
-                    run_status("xdotool", &["mousemove", &x.to_string(), &y.to_string()])
-                }
-            }
+            Action::Move { x, y } => self.linux_move_xy(*x, *y, is_wayland),
             Action::Click { x, y, right } => self.linux_click_xy(*x, *y, *right, is_wayland),
             Action::DoubleClick { x, y } => {
-                if is_wayland && cmd_available("ydotool") {
-                    let _ = run_status("ydotool", &["mousemove", "--absolute", "-x", &x.to_string(), "-y", &y.to_string()]);
-                    run_status("ydotool", &["click", "--repeat", "2", "--next-delay", "20", "0xC0"])
-                } else {
-                    run_status(
-                        "xdotool",
-                        &["mousemove", &x.to_string(), &y.to_string(), "click", "--repeat", "2", "--delay", "1", "1"],
-                    )
-                }
+                let _ = self.linux_click_xy(*x, *y, false, is_wayland);
+                self.linux_click_xy(*x, *y, false, is_wayland)
             }
             Action::ElPress { id } => {
+                // 1. Zero-root native AT-SPI2 direct action (works on Wayland without uinput!)
+                if self.linux_atspi_action(&["press", &id.to_string()]) {
+                    return ActionResult::Applied {
+                        detail: format!("AT-SPI2 pressed #{id}"),
+                    };
+                }
                 let graph = self.last_graph.clone().unwrap_or_else(|| self.snapshot_ui_graph());
                 if let Some(el) = graph.find_by_id(*id) {
                     if !el.bounds.is_empty() {
@@ -376,6 +421,11 @@ impl NativeOsBackend {
             Action::ElNamedPress { name } => {
                 let graph = self.last_graph.clone().unwrap_or_else(|| self.snapshot_ui_graph());
                 if let Some((el, _)) = graph.resolve_target(name, None) {
+                    if self.linux_atspi_action(&["press", &el.id.to_string()]) {
+                        return ActionResult::Applied {
+                            detail: format!("AT-SPI2 pressed '{name}' (#{})", el.id),
+                        };
+                    }
                     if !el.bounds.is_empty() {
                         let (cx, cy) = el.bounds.center();
                         return self.linux_click_xy(cx, cy, false, is_wayland);
@@ -398,15 +448,16 @@ impl NativeOsBackend {
                 }
             }
             Action::ElType { id, text } => {
+                if self.linux_atspi_action(&["type", &id.to_string(), text]) {
+                    return ActionResult::Applied {
+                        detail: format!("AT-SPI2 typed into #{id}"),
+                    };
+                }
                 let graph = self.last_graph.clone().unwrap_or_else(|| self.snapshot_ui_graph());
                 if let Some(el) = graph.find_by_id(*id) {
                     if !el.bounds.is_empty() {
                         let (cx, cy) = el.bounds.center();
-                        let click_res = self.linux_click_xy(cx, cy, false, is_wayland);
-                        if matches!(click_res, ActionResult::Refused { .. }) {
-                            return click_res;
-                        }
-                        return self.linux_type_text(text, is_wayland);
+                        let _ = self.linux_click_xy(cx, cy, false, is_wayland);
                     }
                 }
                 self.linux_type_text(text, is_wayland)
@@ -419,18 +470,44 @@ impl NativeOsBackend {
                     ScrollDirection::Right => "7",
                 };
                 if is_wayland && cmd_available("ydotool") {
-                    let y_delta = match direction {
-                        ScrollDirection::Up => amount.to_string(),
-                        ScrollDirection::Down => (-amount).to_string(),
-                        _ => "0".into(),
+                    let res = if is_ydotool_v0() {
+                        // ydotool 0.1.8 lacks wheel flag; Page_Down/Page_Up or Down/Up arrows scroll reliably!
+                        let key = match direction {
+                            ScrollDirection::Up => "Page_Up",
+                            ScrollDirection::Down => "Page_Down",
+                            ScrollDirection::Left => "Left",
+                            ScrollDirection::Right => "Right",
+                        };
+                        run_status("ydotool", &["key", key])
+                    } else {
+                        let y_delta = match direction {
+                            ScrollDirection::Up => amount.to_string(),
+                            ScrollDirection::Down => (-amount).to_string(),
+                            _ => "0".into(),
+                        };
+                        run_status("ydotool", &["mousemove", "-w", "--", "0", &y_delta])
                     };
-                    run_status("ydotool", &["mousemove", "-w", "--", "0", &y_delta])
-                } else if !is_wayland && cmd_available("xdotool") {
-                    run_status("xdotool", &["click", "--repeat", &amount.to_string(), "--delay", "1", btn])
-                } else {
-                    ActionResult::Refused {
-                        reason: "Wayland scroll requires `ydotool` + `ydotoold` running".into(),
+                    if !matches!(res, ActionResult::Refused { .. }) {
+                        return res;
                     }
+                }
+                if is_wayland && cmd_available("wtype") {
+                    let key = match direction {
+                        ScrollDirection::Up => "Prior",
+                        ScrollDirection::Down => "Next",
+                        ScrollDirection::Left => "Left",
+                        ScrollDirection::Right => "Right",
+                    };
+                    let r = run_status("wtype", &["-k", key]);
+                    if !matches!(r, ActionResult::Refused { .. }) {
+                        return r;
+                    }
+                }
+                if cmd_available("xdotool") {
+                    return run_status("xdotool", &["click", "--repeat", &amount.to_string(), "--delay", "1", btn]);
+                }
+                ActionResult::Refused {
+                    reason: "Wayland scroll requires `wtype` or `ydotool` with uinput access".into(),
                 }
             }
             Action::TypeText { text } => self.linux_type_text(text, is_wayland),
@@ -445,45 +522,76 @@ impl NativeOsBackend {
                     return run_status("pactl", &["set-sink-mute", "@DEFAULT_SINK@", "toggle"]);
                 }
                 if is_wayland && cmd_available("ydotool") {
-                    if let Some(seq) = map_key_combo_ydotool(combo) {
+                    let res = if is_ydotool_v0() {
+                        run_status("ydotool", &["key", &map_key_combo_x11(combo)])
+                    } else if let Some(seq) = map_key_combo_ydotool(combo) {
                         let refs: Vec<&str> = seq.iter().map(String::as_str).collect();
                         let mut args = vec!["key"];
                         args.extend(refs);
-                        return run_status("ydotool", &args);
+                        run_status("ydotool", &args)
+                    } else {
+                        ActionResult::Refused { reason: "unmapped key".into() }
+                    };
+                    if !matches!(res, ActionResult::Refused { .. }) {
+                        return res;
                     }
                 }
                 let xdotool_key = map_key_combo_x11(combo);
                 run_status("xdotool", &["key", "--clearmodifiers", &xdotool_key])
             }
             Action::OpenTarget { target } => {
-                let target_lower = target.to_ascii_lowercase();
-                if target_lower.starts_with("http://") || target_lower.starts_with("https://") {
-                    return match Command::new("xdg-open").arg(target).spawn() {
+                let target_lower = target.trim().to_ascii_lowercase();
+                // Direct website shortcuts
+                let web_url = match target_lower.as_str() {
+                    "youtube" => Some("https://www.youtube.com"),
+                    "google" => Some("https://www.google.com"),
+                    "gmail" => Some("https://mail.google.com"),
+                    "github" => Some("https://github.com"),
+                    "whatsapp" => Some("https://web.whatsapp.com"),
+                    "chatgpt" => Some("https://chatgpt.com"),
+                    _ if target_lower.starts_with("http://") || target_lower.starts_with("https://") => {
+                        Some(target.as_str())
+                    }
+                    _ => None,
+                };
+                if let Some(url) = web_url {
+                    return match Command::new("xdg-open").arg(url).spawn() {
                         Ok(_) => ActionResult::Applied {
-                            detail: format!("opened URL '{target}'"),
+                            detail: format!("opened '{url}'"),
                         },
                         Err(e) => ActionResult::Refused {
-                            reason: format!("failed to open URL '{target}': {e}"),
+                            reason: format!("failed to open '{url}': {e}"),
                         },
                     };
                 }
                 let bin = match target_lower.as_str() {
-                    "chrome" => {
+                    "chrome" | "google chrome" | "browser" => {
                         if cmd_available("google-chrome") { "google-chrome" }
+                        else if cmd_available("google-chrome-stable") { "google-chrome-stable" }
                         else if cmd_available("chromium") { "chromium" }
-                        else { "chromium-browser" }
+                        else if cmd_available("chromium-browser") { "chromium-browser" }
+                        else if cmd_available("brave-browser") { "brave-browser" }
+                        else { "firefox" }
                     }
                     "firefox" => "firefox",
                     "terminal" => {
                         if cmd_available("cosmic-term") { "cosmic-term" }
-                        else if cmd_available("x-terminal-emulator") { "x-terminal-emulator" }
                         else if cmd_available("gnome-terminal") { "gnome-terminal" }
+                        else if cmd_available("x-terminal-emulator") { "x-terminal-emulator" }
                         else { "konsole" }
+                    }
+                    "settings" => {
+                        if cmd_available("cosmic-settings") { "cosmic-settings" }
+                        else { "gnome-control-center" }
                     }
                     "calculator" => {
                         if cmd_available("gnome-calculator") { "gnome-calculator" } else { "kcalc" }
                     }
-                    "files" | "file manager" => "xdg-open",
+                    "files" | "file manager" => {
+                        if cmd_available("cosmic-files") { "cosmic-files" }
+                        else if cmd_available("nautilus") { "nautilus" }
+                        else { "xdg-open" }
+                    }
                     _ => target.as_str(),
                 };
                 let mut cmd = Command::new(bin);
@@ -797,6 +905,25 @@ fn run_status(bin: &str, args: &[&str]) -> ActionResult {
             reason: format!("failed to run {bin}: {e}"),
         },
     }
+}
+
+fn is_ydotool_v0() -> bool {
+    static V0: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V0.get_or_init(|| {
+        Command::new("ydotool")
+            .arg("--help")
+            .output()
+            .map(|o| {
+                let s = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                );
+                // Ubuntu/Pop!_OS ydotool 0.1.8 lists `recorder` and `Available commands:`
+                s.contains("recorder") || s.contains("Available commands:")
+            })
+            .unwrap_or(false)
+    })
 }
 
 fn cmd_available(bin: &str) -> bool {

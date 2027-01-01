@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Just Ask — Custom Colored AI Agent Cursor & Screen Overlay Engine (Wayland + X11 + Cross-OS).
+"""Just Ask — Non-Blocking Colored AI Agent Cursor & Mini-HUD Overlay (Wayland + X11 Safe!).
 
-Renders a distinct, glowing, user-customizable AI Mouse Pointer, animated glide trail,
-click-ripple shockwaves, target bounding boxes, and a compact Floating HUD Pill whenever
-Just Ask operates on your screen — 100% click-through so real input is never blocked!
-
-Listens for ultra-low-latency fire-and-forget UDP JSON events on 127.0.0.1:8179.
-Uses GTK3 + Cairo + GtkLayerShell (native Wayland full-screen overlay layer on COSMIC/Sway/wlroots)
-with automatic X11 transparent overlay fallback.
+CRITICAL WAYLAND SAFETY DESIGN:
+  - NEVER creates a fullscreen window (fullscreen GtkLayerShell Layer.OVERLAY freezes
+    pointer input on COSMIC / GNOME Wayland!).
+  - Instead uses a TINY (220x62 px) localized colored AI cursor popup that stays
+    COMPLETELY HIDDEN (win.hide()) whenever idle, appears briefly (~1.4s) offset
+    beside (x, y) ONLY while Just Ask is actively acting, and auto-hides immediately!
+  - Floating Mini-HUD Pill is a separate tiny (280x34 px) top-center pill that ONLY
+    appears when voice is actively listening/acting and hides cleanly when idle.
 """
 
 from __future__ import annotations
@@ -18,8 +19,6 @@ import os
 import socket
 import threading
 import time
-from collections import deque
-from pathlib import Path
 
 HUD_UDP_HOST = "127.0.0.1"
 HUD_UDP_PORT = 8179
@@ -60,18 +59,18 @@ def draw_ai_cursor_cairo(
 
     # Outer glowing aura around pointer tip
     for ring_idx, radius_mult in enumerate((1.05 + 0.18 * pulse, 0.72 + 0.10 * pulse)):
-        cr.set_source_rgba(r, g, b, (0.14 if ring_idx == 0 else 0.28) * alpha)
-        cr.arc(0, 0, s * 0.52 * radius_mult, 0, math.tau)
+        cr.set_source_rgba(r, g, b, (0.15 if ring_idx == 0 else 0.30) * alpha)
+        cr.arc(0, 0, s * 0.50 * radius_mult, 0, math.tau)
         cr.fill()
 
     if style == "crosshair":
-        rad = s * 0.45
+        rad = s * 0.42
         cr.set_line_width(2.6)
         cr.set_source_rgba(r, g, b, 0.95 * alpha)
         cr.arc(0, 0, rad, 0, math.tau)
         cr.stroke()
         gap = rad * 0.42
-        ext = rad * 1.45
+        ext = rad * 1.42
         for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
             cr.move_to(dx * gap, dy * gap)
             cr.line_to(dx * ext, dy * ext)
@@ -82,24 +81,24 @@ def draw_ai_cursor_cairo(
 
     elif style == "dot_halo":
         cr.set_source_rgba(r, g, b, 0.35 * alpha)
-        cr.arc(0, 0, s * (0.48 + 0.12 * pulse), 0, math.tau)
+        cr.arc(0, 0, s * (0.45 + 0.12 * pulse), 0, math.tau)
         cr.fill()
         cr.set_source_rgba(r, g, b, 0.95 * alpha)
-        cr.arc(0, 0, s * 0.26, 0, math.tau)
+        cr.arc(0, 0, s * 0.25, 0, math.tau)
         cr.fill()
-        cr.set_line_width(2.5)
+        cr.set_line_width(2.4)
         cr.set_source_rgba(1.0, 1.0, 1.0, 0.95 * alpha)
-        cr.arc(0, 0, s * 0.26, 0, math.tau)
+        cr.arc(0, 0, s * 0.25, 0, math.tau)
         cr.stroke()
 
     else:
         # "arrow_ring" and "dual_badge": Distinct Glowing Colored AI Mouse Cursor Pointer!
         cr.set_line_width(2.0)
-        cr.set_source_rgba(r, g, b, 0.85 * alpha)
+        cr.set_source_rgba(r, g, b, 0.88 * alpha)
         cr.arc(0, 0, s * (0.34 + 0.08 * pulse), 0, math.tau)
         cr.stroke()
 
-        # Soft drop shadow
+        # Drop shadow
         cr.save()
         cr.translate(2.0, 3.0)
         _trace_pointer_path(cr, s)
@@ -107,7 +106,7 @@ def draw_ai_cursor_cairo(
         cr.fill()
         cr.restore()
 
-        # Crisp colored AI cursor body + white contrast outline
+        # Colored AI cursor body + white outline
         _trace_pointer_path(cr, s)
         cr.set_source_rgba(r, g, b, 0.98 * alpha)
         cr.fill_preserve()
@@ -115,11 +114,11 @@ def draw_ai_cursor_cairo(
         cr.set_source_rgba(1.0, 1.0, 1.0, 0.96 * alpha)
         cr.stroke()
 
-        # Tiny glowing "AI" pill anchored near cursor tail
-        badge_x = s * 0.62
-        badge_y = s * 0.72
+        # Glowing "AI" micro-badge
+        badge_x = s * 0.60
+        badge_y = s * 0.68
         _draw_rounded_rect(cr, badge_x, badge_y, 26, 15, 7)
-        cr.set_source_rgba(0.06, 0.08, 0.12, 0.92 * alpha)
+        cr.set_source_rgba(0.06, 0.08, 0.12, 0.94 * alpha)
         cr.fill_preserve()
         cr.set_line_width(1.3)
         cr.set_source_rgba(r, g, b, 0.95 * alpha)
@@ -130,43 +129,42 @@ def draw_ai_cursor_cairo(
         cr.move_to(badge_x + 6, badge_y + 11)
         cr.show_text("AI")
 
-    # Action label bubble beside cursor
     if label:
+        short = label[:26] + ("..." if len(label) > 26 else "")
         cr.select_font_face("Sans", 0, 1)
-        cr.set_font_size(12.5)
-        ext = cr.text_extents(label)
-        pad_x = 11.0
+        cr.set_font_size(12.0)
+        ext = cr.text_extents(short)
+        pad_x = 10.0
         box_w = ext.width + pad_x * 2 + 12.0
-        box_h = 26.0
+        box_h = 25.0
         bx = s * 0.85
-        by = -box_h * 0.5
-        _draw_rounded_rect(cr, bx, by, box_w, box_h, 13.0)
-        cr.set_source_rgba(0.07, 0.09, 0.14, 0.92 * alpha)
+        by = -box_h * 0.45
+        _draw_rounded_rect(cr, bx, by, box_w, box_h, 12.5)
+        cr.set_source_rgba(0.07, 0.09, 0.14, 0.94 * alpha)
         cr.fill_preserve()
         cr.set_line_width(1.5)
-        cr.set_source_rgba(r, g, b, 0.90 * alpha)
+        cr.set_source_rgba(r, g, b, 0.92 * alpha)
         cr.stroke()
 
-        # Colored status dot inside action pill
         cr.set_source_rgba(r, g, b, alpha)
-        cr.arc(bx + 11.0, by + box_h / 2.0, 4.0, 0, math.tau)
+        cr.arc(bx + 10.0, by + box_h / 2.0, 3.8, 0, math.tau)
         cr.fill()
 
         cr.set_source_rgba(0.96, 0.98, 1.0, 0.98 * alpha)
-        cr.move_to(bx + 20.0, by + 17.0)
-        cr.show_text(label)
+        cr.move_to(bx + 19.0, by + 16.5)
+        cr.show_text(short)
 
     cr.restore()
 
 
 def _trace_pointer_path(cr, s: float) -> None:
     cr.move_to(0.0, 0.0)
-    cr.line_to(0.0, s * 0.96)
-    cr.line_to(s * 0.25, s * 0.72)
-    cr.line_to(s * 0.44, s * 1.06)
-    cr.line_to(s * 0.58, s * 0.99)
-    cr.line_to(s * 0.40, s * 0.66)
-    cr.line_to(s * 0.74, s * 0.64)
+    cr.line_to(0.0, s * 0.94)
+    cr.line_to(s * 0.25, s * 0.70)
+    cr.line_to(s * 0.44, s * 1.04)
+    cr.line_to(s * 0.58, s * 0.97)
+    cr.line_to(s * 0.40, s * 0.64)
+    cr.line_to(s * 0.72, s * 0.62)
     cr.close_path()
 
 
@@ -181,7 +179,15 @@ def _draw_rounded_rect(cr, x: float, y: float, w: float, h: float, r: float) -> 
 
 
 class AiCursorOverlayGTK:
-    """Full-screen 60 FPS transparent click-through Cairo overlay (Wayland LayerShell + X11)."""
+    """Tiny, non-blocking, hidden-when-idle AI Cursor Indicator + Top Mini-HUD Pill.
+
+    NEVER creates a fullscreen window so it can NEVER freeze or block clicks on Wayland or X11!
+    """
+
+    CURSOR_WIN_W = 260
+    CURSOR_WIN_H = 84
+    HUD_WIN_W = 300
+    HUD_WIN_H = 40
 
     def __init__(self, settings_getter):
         import gi
@@ -197,48 +203,20 @@ class AiCursorOverlayGTK:
         self.cairo = cairo
         self.get_settings = settings_getter
         self.wayland_layer_shell = False
+        self._LayerShell = None
 
-        is_wayland = bool(os.environ.get("WAYLAND_DISPLAY"))
-        # On Wayland use TOPLEVEL + GtkLayerShell (Layer.OVERLAY); on X11 use POPUP so
-        # the colored AI cursor ALWAYS floats above every window without stealing focus!
-        win_type = Gtk.WindowType.TOPLEVEL if is_wayland else Gtk.WindowType.POPUP
-        self.win = Gtk.Window(type=win_type)
-        self.win.set_title("Just Ask AI Cursor Overlay")
-        self.win.set_decorated(False)
-        self.win.set_skip_taskbar_hint(True)
-        self.win.set_skip_pager_hint(True)
-        self.win.set_accept_focus(False)
-        self.win.set_focus_on_map(False)
-        self.win.set_app_paintable(True)
-
-        screen = self.win.get_screen()
-        visual = screen.get_rgba_visual()
-        if visual is not None:
-            self.win.set_visual(visual)
-
-        # Try native Wayland GtkLayerShell first (Pop!_OS COSMIC / Sway / Hyprland / wlroots)
-        if is_wayland:
+        self.is_wayland = bool(os.environ.get("WAYLAND_DISPLAY"))
+        if self.is_wayland:
             try:
                 gi.require_version("GtkLayerShell", "0.1")
                 from gi.repository import GtkLayerShell
 
                 if GtkLayerShell.is_supported():
-                    GtkLayerShell.init_for_window(self.win)
-                    GtkLayerShell.set_layer(self.win, GtkLayerShell.Layer.OVERLAY)
-                    GtkLayerShell.set_keyboard_mode(self.win, GtkLayerShell.KeyboardMode.NONE)
-                    GtkLayerShell.set_exclusive_zone(self.win, -1)
-                    for edge in (
-                        GtkLayerShell.Edge.TOP,
-                        GtkLayerShell.Edge.BOTTOM,
-                        GtkLayerShell.Edge.LEFT,
-                        GtkLayerShell.Edge.RIGHT,
-                    ):
-                        GtkLayerShell.set_anchor(self.win, edge, True)
                     self.wayland_layer_shell = True
+                    self._LayerShell = GtkLayerShell
             except Exception:
                 self.wayland_layer_shell = False
 
-        # Determine primary monitor geometry
         display = Gdk.Display.get_default()
         mon = display.get_primary_monitor() if display else None
         if mon is None and display and display.get_n_monitors() > 0:
@@ -249,52 +227,104 @@ class AiCursorOverlayGTK:
         else:
             self.screen_w, self.screen_h = 1920, 1080
 
-        if not self.wayland_layer_shell:
-            self.win.set_keep_above(True)
-            self.win.set_default_size(self.screen_w, self.screen_h)
-            self.win.move(0, 0)
-            self.win.stick()
+        # 1. Tiny Localized AI Cursor Window (starts COMPLETELY HIDDEN!)
+        self.cursor_win = self._make_tiny_window("Just Ask AI Cursor", self.CURSOR_WIN_W, self.CURSOR_WIN_H)
+        if self.wayland_layer_shell:
+            ls = self._LayerShell
+            ls.init_for_window(self.cursor_win)
+            ls.set_layer(self.cursor_win, ls.Layer.TOP)
+            ls.set_keyboard_mode(self.cursor_win, ls.KeyboardMode.NONE)
+            ls.set_exclusive_zone(self.cursor_win, 0)
+            # Anchor ONLY TOP + LEFT (NEVER fullscreen!) so it's just a tiny localized indicator!
+            ls.set_anchor(self.cursor_win, ls.Edge.TOP, True)
+            ls.set_anchor(self.cursor_win, ls.Edge.LEFT, True)
+            ls.set_margin(self.cursor_win, ls.Edge.LEFT, 200)
+            ls.set_margin(self.cursor_win, ls.Edge.TOP, 200)
 
-        self.area = Gtk.DrawingArea()
-        self.area.connect("draw", self._on_draw)
-        self.win.add(self.area)
-        self.win.connect("realize", self._make_click_through)
-        self.win.connect("size-allocate", self._make_click_through)
+        self.cursor_area = Gtk.DrawingArea()
+        self.cursor_area.set_size_request(self.CURSOR_WIN_W, self.CURSOR_WIN_H)
+        self.cursor_area.connect("draw", self._on_draw_cursor)
+        self.cursor_win.add(self.cursor_area)
+        self.cursor_win.hide()  # HIDDEN until an AI action fires!
 
-        # Animation state
-        self.cur_x = self.screen_w * 0.5
-        self.cur_y = self.screen_h * 0.5
-        self.target_x = self.cur_x
-        self.target_y = self.cur_y
-        self.cursor_last_active = 0.0
+        # 2. Tiny Top-Center Mini-HUD Pill (starts COMPLETELY HIDDEN!)
+        self.hud_win = self._make_tiny_window("Just Ask Status Pill", self.HUD_WIN_W, self.HUD_WIN_H)
+        if self.wayland_layer_shell:
+            ls = self._LayerShell
+            ls.init_for_window(self.hud_win)
+            ls.set_layer(self.hud_win, ls.Layer.TOP)
+            ls.set_keyboard_mode(self.hud_win, ls.KeyboardMode.NONE)
+            ls.set_exclusive_zone(self.hud_win, 0)
+            ls.set_anchor(self.hud_win, ls.Edge.TOP, True)
+            ls.set_margin(self.hud_win, ls.Edge.TOP, 10)
+        else:
+            self.hud_win.move(max(0, (self.screen_w - self.HUD_WIN_W) // 2), 10)
+
+        self.hud_area = Gtk.DrawingArea()
+        self.hud_area.set_size_request(self.HUD_WIN_W, self.HUD_WIN_H)
+        self.hud_area.connect("draw", self._on_draw_hud)
+        self.hud_win.add(self.hud_area)
+        self.hud_win.hide()  # HIDDEN when idle!
+
+        # State
+        self.cursor_visible = False
+        self.cursor_hide_at = 0.0
+        self.cursor_ripple_start = 0.0
         self.cursor_label = ""
-        self.target_rect = None  # (cx, cy, w, h, expire_t)
-        self.ripples: list[dict] = []
-        self.trail: deque[tuple[float, float, float]] = deque(maxlen=22)
-
         self.hud_state = "idle"
         self.hud_detail = "Ready"
-        self.hud_updated_at = 0.0
+        self.hud_visible = False
         self._start_t = time.monotonic()
 
         self._stop_evt = threading.Event()
         self._udp_thread = threading.Thread(target=self._udp_listener, daemon=True)
         self._udp_thread.start()
 
-        self.win.show_all()
-        self._make_click_through()
-        self.GLib.timeout_add(16, self._tick)  # ~60 FPS smooth animation
+        self.GLib.timeout_add(33, self._tick)  # ~30 FPS only when visible; 0% CPU when hidden!
 
-    def _make_click_through(self, *_args) -> None:
-        """Sets an empty Cairo input region so EVERY mouse click passes straight through to apps below."""
+    def _make_tiny_window(self, title: str, w: int, h: int):
+        # POPUP on X11 (never steals focus); TOPLEVEL on Wayland (layer-shell requires TOPLEVEL)
+        wtype = self.Gtk.WindowType.TOPLEVEL if self.is_wayland else self.Gtk.WindowType.POPUP
+        win = self.Gtk.Window(type=wtype)
+        win.set_title(title)
+        win.set_decorated(False)
+        win.set_resizable(False)
+        win.set_default_size(w, h)
+        win.set_skip_taskbar_hint(True)
+        win.set_skip_pager_hint(True)
+        win.set_accept_focus(False)
+        win.set_focus_on_map(False)
+        win.set_app_paintable(True)
+        if not self.is_wayland:
+            win.set_keep_above(True)
+            win.stick()
+        screen = win.get_screen()
+        visual = screen.get_rgba_visual()
+        if visual is not None:
+            win.set_visual(visual)
+        win.connect("map", self._apply_passthrough)
+        return win
+
+    def _apply_passthrough(self, win) -> None:
         try:
-            empty_region = self.cairo.Region()
-            self.win.input_shape_combine_region(empty_region)
-            gdk_win = self.win.get_window()
-            if gdk_win is not None:
-                gdk_win.set_pass_through(True)
+            empty = self.cairo.Region()
+            win.input_shape_combine_region(empty)
+            gw = win.get_window()
+            if gw is not None:
+                gw.set_pass_through(True)
         except Exception:
             pass
+
+    def _move_cursor_window(self, x: int, y: int) -> None:
+        # Offset slightly (+12, +12) so the tiny popup NEVER sits under the exact click pixel!
+        px = max(8, min(self.screen_w - self.CURSOR_WIN_W - 8, x - 20))
+        py = max(8, min(self.screen_h - self.CURSOR_WIN_H - 8, y - 20))
+        if self.wayland_layer_shell:
+            ls = self._LayerShell
+            ls.set_margin(self.cursor_win, ls.Edge.LEFT, px)
+            ls.set_margin(self.cursor_win, ls.Edge.TOP, py)
+        else:
+            self.cursor_win.move(px, py)
 
     def _udp_listener(self) -> None:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -317,55 +347,62 @@ class AiCursorOverlayGTK:
 
     def handle_event(self, msg: dict) -> bool:
         now = time.monotonic()
+        cfg = self.get_settings()
         etype = msg.get("type", "cursor")
+
         if etype == "state":
             self.hud_state = msg.get("state", "idle")
             self.hud_detail = msg.get("detail", "")
-            self.hud_updated_at = now
+            want_hud = cfg.get("floating_hud", True) and self.hud_state in (
+                "listening",
+                "transcribing",
+                "thinking",
+                "acting",
+                "killed",
+                "needs_ai",
+            )
+            if want_hud:
+                if not self.hud_visible:
+                    self.hud_win.show_all()
+                    self._apply_passthrough(self.hud_win)
+                    self.hud_visible = True
+                self.hud_area.queue_draw()
+            elif self.hud_visible:
+                self.hud_win.hide()
+                self.hud_visible = False
             return False
 
-        # Cursor event
+        # Cursor action event
+        if not cfg.get("cursor_overlay_enabled", True):
+            return False
+
         x = int(msg.get("x", -1))
         y = int(msg.get("y", -1))
-        w = int(msg.get("w", 0))
-        h = int(msg.get("h", 0))
         kind = msg.get("kind", "click")
         label = msg.get("label", "")
 
         if x < 0 or y < 0:
-            # Anchor non-coordinate actions (scroll/open/hotkey) cleanly near top-center below HUD
             x = int(self.screen_w * 0.5)
-            y = int(min(130, self.screen_h * 0.14))
+            y = 78
 
-        self.target_x = float(max(8, min(self.screen_w - 8, x)))
-        self.target_y = float(max(8, min(self.screen_h - 8, y)))
-        self.cursor_last_active = now
         self.cursor_label = label
-        self.hud_state = "acting"
-        self.hud_detail = label or kind
-        self.hud_updated_at = now
-
-        if w > 4 and h > 4:
-            self.target_rect = (self.target_x, self.target_y, float(w), float(h), now + 2.2)
-
-        if kind in ("click", "type", "guide", "scroll", "action"):
-            self.ripples.append({
-                "x": self.target_x,
-                "y": self.target_y,
-                "start": now,
-                "duration": 0.72 if kind != "guide" else 1.6,
-                "max_r": 58.0 if kind != "guide" else 84.0,
-            })
+        self.cursor_ripple_start = now
+        self.cursor_hide_at = now + (2.0 if kind == "guide" else 1.35)
+        self._move_cursor_window(x, y)
+        if not self.cursor_visible:
+            self.cursor_win.show_all()
+            self._apply_passthrough(self.cursor_win)
+            self.cursor_visible = True
+        self.cursor_area.queue_draw()
         return False
 
     def run_demo_preview(self) -> None:
-        """Runs a live 3-point colored AI cursor demonstration across the screen!"""
-        cx, cy = int(self.screen_w * 0.5), int(self.screen_h * 0.45)
+        """Flashes the tiny non-blocking colored AI cursor at 3 points and auto-hides cleanly!"""
+        cx, cy = int(self.screen_w * 0.5), int(self.screen_h * 0.42)
         steps = [
-            (0, {"type": "cursor", "kind": "move", "x": cx - 220, "y": cy - 80, "w": 0, "h": 0, "label": "AI Cursor Active"}),
-            (450, {"type": "cursor", "kind": "click", "x": cx + 190, "y": cy - 40, "w": 150, "h": 44, "label": "Clicking Search"}),
-            (1050, {"type": "cursor", "kind": "type", "x": cx, "y": cy + 110, "w": 240, "h": 40, "label": "Typing Command"}),
-            (1650, {"type": "cursor", "kind": "guide", "x": cx - 120, "y": cy + 40, "w": 120, "h": 46, "label": "Guide Spotlight"}),
+            (0, {"type": "cursor", "kind": "move", "x": cx - 180, "y": cy - 60, "label": "AI Cursor Active"}),
+            (550, {"type": "cursor", "kind": "click", "x": cx + 120, "y": cy - 20, "label": "Clicking Search"}),
+            (1150, {"type": "cursor", "kind": "guide", "x": cx - 40, "y": cy + 80, "label": "Guide Spotlight"}),
         ]
         for delay_ms, ev in steps:
             self.GLib.timeout_add(delay_ms, lambda e=ev: self.handle_event(e))
@@ -374,31 +411,17 @@ class AiCursorOverlayGTK:
         if self._stop_evt.is_set():
             return False
         now = time.monotonic()
-        # Smooth cubic-like glide interpolation toward target
-        dx = self.target_x - self.cur_x
-        dy = self.target_y - self.cur_y
-        if abs(dx) > 0.4 or abs(dy) > 0.4:
-            self.cur_x += dx * 0.24
-            self.cur_y += dy * 0.24
-            self.trail.append((self.cur_x, self.cur_y, now))
-
-        self.ripples = [rp for rp in self.ripples if now - rp["start"] < rp["duration"]]
-        if self.target_rect and now > self.target_rect[4]:
-            self.target_rect = None
-
-        # Only redraw when something is visible (0% CPU when idle!)
-        cfg = self.get_settings()
-        active_cursor = (now - self.cursor_last_active) < 3.4
-        show_hud = cfg.get("floating_hud", True) and (
-            self.hud_state in ("listening", "transcribing", "thinking", "acting", "killed", "needs_ai")
-            or (now - self.hud_updated_at) < 3.5
-        )
-        if active_cursor or self.ripples or show_hud:
-            self.area.queue_draw()
+        if self.cursor_visible:
+            if now >= self.cursor_hide_at:
+                self.cursor_win.hide()
+                self.cursor_visible = False
+            else:
+                self.cursor_area.queue_draw()
+        if self.hud_visible:
+            self.hud_area.queue_draw()
         return True
 
-    def _on_draw(self, _widget, cr) -> bool:
-        # Clear completely transparent
+    def _on_draw_cursor(self, _widget, cr) -> bool:
         cr.set_operator(self.cairo.OPERATOR_SOURCE)
         cr.set_source_rgba(0, 0, 0, 0)
         cr.paint()
@@ -409,75 +432,44 @@ class AiCursorOverlayGTK:
         rgb = hex_to_rgb01(cfg.get("cursor_color", "#00E5FF"))
         r, g, b = rgb
 
-        # 1. Floating Top-Center Mini-HUD Pill
-        if cfg.get("floating_hud", True):
-            hud_active = self.hud_state in ("listening", "transcribing", "thinking", "acting", "killed", "needs_ai")
-            hud_fade = 1.0 if hud_active else max(0.0, 1.0 - (now - self.hud_updated_at) / 3.5)
-            if hud_fade > 0.02:
-                self._draw_hud_pill(cr, rgb, hud_fade, now - self._start_t)
+        rem = max(0.0, self.cursor_hide_at - now)
+        alpha = 1.0 if rem > 0.35 else (rem / 0.35)
+        cx, cy = 28.0, 28.0
 
-        if not cfg.get("cursor_overlay_enabled", True):
-            return False
-
-        # 2. Target UI Element Spotlight Bounding Box
-        if self.target_rect:
-            cx, cy, rw, rh, exp = self.target_rect
-            rem = max(0.0, min(1.0, (exp - now) / 0.6))
-            _draw_rounded_rect(cr, cx - rw / 2.0 - 4, cy - rh / 2.0 - 4, rw + 8, rh + 8, 8.0)
-            cr.set_source_rgba(r, g, b, 0.14 * rem)
-            cr.fill_preserve()
-            cr.set_line_width(2.2)
-            cr.set_source_rgba(r, g, b, 0.90 * rem)
-            cr.stroke()
-
-        # 3. Click Ripples
+        # Click ripple ring inside the tiny localized popup
         if cfg.get("cursor_ripple", True):
-            for rp in self.ripples:
-                t = (now - rp["start"]) / rp["duration"]
-                if 0.0 <= t <= 1.0:
-                    ease = 1.0 - (1.0 - t) ** 3
-                    rad = 8.0 + rp["max_r"] * ease
-                    fade = (1.0 - t) ** 1.5
-                    cr.set_line_width(3.0 * fade + 0.8)
-                    cr.set_source_rgba(r, g, b, 0.88 * fade)
-                    cr.arc(rp["x"], rp["y"], rad, 0, math.tau)
-                    cr.stroke()
-                    cr.set_line_width(1.6 * fade + 0.4)
-                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.55 * fade)
-                    cr.arc(rp["x"], rp["y"], rad * 0.62, 0, math.tau)
-                    cr.stroke()
+            t = (now - self.cursor_ripple_start) / 0.65
+            if 0.0 <= t <= 1.0:
+                ease = 1.0 - (1.0 - t) ** 3
+                rad = 6.0 + 22.0 * ease
+                fade = (1.0 - t) ** 1.4
+                cr.set_line_width(2.5 * fade + 0.6)
+                cr.set_source_rgba(r, g, b, 0.90 * fade)
+                cr.arc(cx, cy, rad, 0, math.tau)
+                cr.stroke()
 
-        # 4. Smooth Neon Glide Trail
-        age = now - self.cursor_last_active
-        if age < 3.4:
-            alpha = 1.0 if age < 2.6 else max(0.0, 1.0 - (age - 2.6) / 0.8)
-            if cfg.get("cursor_trail", True) and len(self.trail) >= 2:
-                pts = [(tx, ty, ts) for tx, ty, ts in self.trail if now - ts < 0.45]
-                for idx in range(1, len(pts)):
-                    p0, p1 = pts[idx - 1], pts[idx]
-                    seg_a = max(0.0, 1.0 - (now - p1[2]) / 0.45) * 0.55 * alpha
-                    cr.set_line_width(3.8 * (idx / len(pts)))
-                    cr.set_source_rgba(r, g, b, seg_a)
-                    cr.move_to(p0[0], p0[1])
-                    cr.line_to(p1[0], p1[1])
-                    cr.stroke()
-
-            # 5. Glowing Custom-Colored AI Cursor!
-            lbl = self.cursor_label if cfg.get("cursor_label", True) else ""
-            draw_ai_cursor_cairo(
-                cr,
-                self.cur_x,
-                self.cur_y,
-                float(cfg.get("cursor_size", 34)),
-                rgb,
-                cfg.get("cursor_style", "arrow_ring"),
-                alpha=alpha,
-                pulse_phase=now - self._start_t,
-                label=lbl,
-            )
+        lbl = self.cursor_label if cfg.get("cursor_label", True) else ""
+        draw_ai_cursor_cairo(
+            cr,
+            cx,
+            cy,
+            min(38.0, float(cfg.get("cursor_size", 34))),
+            rgb,
+            cfg.get("cursor_style", "arrow_ring"),
+            alpha=alpha,
+            pulse_phase=now - self._start_t,
+            label=lbl,
+        )
         return False
 
-    def _draw_hud_pill(self, cr, rgb: tuple[float, float, float], alpha: float, elapsed: float) -> None:
+    def _on_draw_hud(self, _widget, cr) -> bool:
+        cr.set_operator(self.cairo.OPERATOR_SOURCE)
+        cr.set_source_rgba(0, 0, 0, 0)
+        cr.paint()
+        cr.set_operator(self.cairo.OPERATOR_OVER)
+
+        cfg = self.get_settings()
+        rgb = hex_to_rgb01(cfg.get("cursor_color", "#00E5FF"))
         r, g, b = rgb
         state_colors = {
             "listening": (0.0, 0.90, 0.46),
@@ -488,39 +480,36 @@ class AiCursorOverlayGTK:
         }
         dr, dg, db = state_colors.get(self.hud_state, (r, g, b))
         text = f"Just Ask  •  {self.hud_detail or self.hud_state.title()}"
-        if len(text) > 54:
-            text = text[:51] + "..."
+        if len(text) > 36:
+            text = text[:33] + "..."
 
-        cr.select_font_face("Sans", 0, 1)
-        cr.set_font_size(13.0)
-        ext = cr.text_extents(text)
-        pill_w = ext.width + 46.0
-        pill_h = 34.0
-        px = (self.screen_w - pill_w) * 0.5
-        py = 14.0
-
-        _draw_rounded_rect(cr, px, py, pill_w, pill_h, 17.0)
-        cr.set_source_rgba(0.06, 0.08, 0.13, 0.90 * alpha)
+        _draw_rounded_rect(cr, 4, 3, self.HUD_WIN_W - 8, self.HUD_WIN_H - 6, 17.0)
+        cr.set_source_rgba(0.06, 0.08, 0.13, 0.92)
         cr.fill_preserve()
         cr.set_line_width(1.6)
-        cr.set_source_rgba(dr, dg, db, 0.85 * alpha)
+        cr.set_source_rgba(dr, dg, db, 0.90)
         cr.stroke()
 
-        pulse = 0.65 + 0.35 * math.sin(elapsed * 6.0)
-        cr.set_source_rgba(dr, dg, db, 0.30 * alpha * pulse)
-        cr.arc(px + 18.0, py + pill_h * 0.5, 8.5, 0, math.tau)
+        pulse = 0.65 + 0.35 * math.sin((time.monotonic() - self._start_t) * 6.0)
+        cr.set_source_rgba(dr, dg, db, 0.32 * pulse)
+        cr.arc(22.0, self.HUD_WIN_H * 0.5, 8.0, 0, math.tau)
         cr.fill()
-        cr.set_source_rgba(dr, dg, db, 0.98 * alpha)
-        cr.arc(px + 18.0, py + pill_h * 0.5, 4.6, 0, math.tau)
+        cr.set_source_rgba(dr, dg, db, 0.98)
+        cr.arc(22.0, self.HUD_WIN_H * 0.5, 4.4, 0, math.tau)
         cr.fill()
 
-        cr.set_source_rgba(0.95, 0.97, 1.0, 0.98 * alpha)
-        cr.move_to(px + 32.0, py + 21.5)
+        cr.select_font_face("Sans", 0, 1)
+        cr.set_font_size(12.5)
+        cr.set_source_rgba(0.95, 0.97, 1.0, 0.98)
+        cr.move_to(36.0, 24.5)
         cr.show_text(text)
+        return False
 
     def shutdown(self) -> None:
         self._stop_evt.set()
-        try:
-            self.win.destroy()
-        except Exception:
-            pass
+        for w in (self.cursor_win, self.hud_win):
+            try:
+                w.hide()
+                w.destroy()
+            except Exception:
+                pass

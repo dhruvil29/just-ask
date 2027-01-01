@@ -1044,9 +1044,9 @@ def run_gtk_app() -> None:
 
             def worker():
                 try:
-                    out = subprocess.check_output(cmd, stderr=subprocess.STDOUT, text=True, timeout=35)
-                    for ln in out.splitlines():
-                        if ln.startswith(("Result:", "Actions:", "AI Brain:", "  ->")):
+                    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=35)
+                    for ln in proc.stdout.splitlines():
+                        if ln.strip() and not ln.startswith(("8-Clock", "Step |", "-----")):
                             GLib.idle_add(self._append_log, "   " + ln)
                 except Exception as exc:
                     GLib.idle_add(self._append_log, f"   ⚠ Error: {exc}")
