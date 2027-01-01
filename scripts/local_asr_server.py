@@ -3,17 +3,19 @@
 
 Supports English, Hindi, Gujarati, Punjabi, Hinglish/Gujlish/Punglish, and 99+ languages
 using local faster-whisper (int8, zero API cost, zero cloud telemetry).
+Decodes 16 kHz PCM WAV directly to float32 NumPy in RAM (zero disk writes, zero PyAV dependency!).
 Binds STRICTLY to 127.0.0.1 so microphone audio NEVER leaves your Linux laptop.
 """
 
 from __future__ import annotations
 
 import base64
+import io
 import json
 import os
-import tempfile
 import threading
 import traceback
+import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HOST = "127.0.0.1"
@@ -53,6 +55,26 @@ def load_model_background() -> None:
         traceback.print_exc()
 
 
+def decode_wav_to_float32_in_ram(wav_bytes: bytes):
+    """Decodes 16-bit PCM WAV bytes directly into a 1D float32 numpy array in RAM.
+    Completely bypasses PyAV (`av.open`) and avoids writing any audio to disk!
+    """
+    import numpy as np
+
+    with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+        channels = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        frames = wf.readframes(wf.getnframes())
+
+    if sampwidth != 2:
+        raise ValueError(f"expected 16-bit PCM WAV, got {sampwidth * 8}-bit")
+
+    audio = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+    if channels > 1:
+        audio = audio.reshape(-1, channels).mean(axis=1)
+    return audio
+
+
 class AsrHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -73,7 +95,6 @@ class AsrHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "not found"})
 
     def do_POST(self) -> None:
-        tmp_path = None
         try:
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(length)
@@ -85,7 +106,11 @@ class AsrHandler(BaseHTTPRequestHandler):
                 model = _MODEL
 
             if state == "loading" or model is None:
-                msg = f"ASR model failed to load: {err}" if state == "error" else "ASR model is still downloading/loading; please wait a moment"
+                msg = (
+                    f"ASR model failed to load: {err}"
+                    if state == "error"
+                    else "ASR model is still downloading/loading; please wait a moment"
+                )
                 self._send_json(503, {"error": msg, "status": state})
                 return
 
@@ -98,17 +123,18 @@ class AsrHandler(BaseHTTPRequestHandler):
                 return
 
             wav_bytes = base64.b64decode(wav_b64)
-            fd, tmp_path = tempfile.mkstemp(suffix=".wav", prefix="just-ask-")
-            with os.fdopen(fd, "wb") as f:
-                f.write(wav_bytes)
+            audio_np = decode_wav_to_float32_in_ram(wav_bytes)
+            if audio_np.size < 1600:
+                self._send_json(200, {"text": "", "language": lang or "en"})
+                return
 
             lang_arg = None if lang in ("", "auto") else lang
             with _INFER_LOCK:
                 segments, info = model.transcribe(
-                    tmp_path,
+                    audio_np,
                     language=lang_arg,
                     beam_size=1,
-                    vad_filter=True,
+                    vad_filter=False,
                     initial_prompt=hotwords or None,
                 )
                 text = " ".join(seg.text.strip() for seg in segments).strip()
@@ -118,12 +144,6 @@ class AsrHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             traceback.print_exc()
             self._send_json(500, {"error": f"{type(exc).__name__}: {exc}"})
-        finally:
-            if tmp_path and os.path.exists(tmp_path):
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
 
     def _send_json(self, status: int, payload: dict) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
