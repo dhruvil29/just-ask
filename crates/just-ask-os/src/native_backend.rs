@@ -173,6 +173,15 @@ impl NativeOsBackend {
                 }
             }
             Action::PressKey { combo } => {
+                if combo == "XF86AudioRaiseVolume" && cmd_available("pactl") {
+                    return run_status("pactl", &["set-sink-volume", "@DEFAULT_SINK@", "+8%"]);
+                }
+                if combo == "XF86AudioLowerVolume" && cmd_available("pactl") {
+                    return run_status("pactl", &["set-sink-volume", "@DEFAULT_SINK@", "-8%"]);
+                }
+                if combo == "XF86AudioMute" && cmd_available("pactl") {
+                    return run_status("pactl", &["set-sink-mute", "@DEFAULT_SINK@", "toggle"]);
+                }
                 let xdotool_key = map_key_combo_x11(combo);
                 run_status("xdotool", &["key", "--clearmodifiers", &xdotool_key])
             }

@@ -54,18 +54,24 @@ _MODEL_LOCK = threading.Lock()
 _INFER_LOCK = threading.Lock()
 
 
-def detect_best_device() -> tuple[str, str]:
+def candidate_backends() -> list[tuple[str, str]]:
     if DEVICE != "auto":
-        return (DEVICE, "float16" if DEVICE == "cuda" else "int8")
+        return [(DEVICE, "int8" if DEVICE == "cpu" else "float16"), ("cpu", "int8")]
+    backends: list[tuple[str, str]] = []
     if os.path.exists("/dev/nvidia0"):
         try:
             import ctranslate2
 
             if ctranslate2.get_cuda_device_count() > 0:
-                return ("cuda", "float16")
+                backends.extend([
+                    ("cuda", "float16"),
+                    ("cuda", "int8_float32"),
+                    ("cuda", "int8"),
+                ])
         except Exception:
             pass
-    return ("cpu", "int8")
+    backends.append(("cpu", "int8"))
+    return backends
 
 
 def load_model_background() -> None:
@@ -73,24 +79,37 @@ def load_model_background() -> None:
     try:
         from faster_whisper import WhisperModel
 
-        dev, compute = detect_best_device()
-        threads = max(2, min(8, os.cpu_count() or 4))
-        print(
-            f"[Just Ask ASR] Pre-loading faster-whisper '{MODEL_SIZE}' ({dev}/{compute}, threads={threads})...",
-            flush=True,
-        )
-        m = WhisperModel(
-            MODEL_SIZE,
-            device=dev,
-            compute_type=compute,
-            cpu_threads=threads,
-            num_workers=1,
-        )
-        with _MODEL_LOCK:
-            _MODEL = m
-            _MODEL_STATE = "ready"
-            _MODEL_ERROR = ""
-        print("[Just Ask ASR] Model READY on http://127.0.0.1:8178 !", flush=True)
+        threads = max(4, min(12, os.cpu_count() or 4))
+        last_exc: Exception | None = None
+        for dev, compute in candidate_backends():
+            try:
+                print(
+                    f"[Just Ask ASR] Trying faster-whisper '{MODEL_SIZE}' ({dev}/{compute}, threads={threads})...",
+                    flush=True,
+                )
+                m = WhisperModel(
+                    MODEL_SIZE,
+                    device=dev,
+                    compute_type=compute,
+                    cpu_threads=threads,
+                    num_workers=1,
+                )
+                with _MODEL_LOCK:
+                    _MODEL = m
+                    _MODEL_STATE = "ready"
+                    _MODEL_ERROR = ""
+                print(
+                    f"[Just Ask ASR] Model READY on http://127.0.0.1:8178 ({dev}/{compute})!",
+                    flush=True,
+                )
+                return
+            except Exception as exc:
+                last_exc = exc
+                print(
+                    f"[Just Ask ASR] Backend {dev}/{compute} unavailable ({exc}); trying fallback...",
+                    flush=True,
+                )
+        raise last_exc or RuntimeError("no working faster-whisper backend found")
     except Exception as exc:
         with _MODEL_LOCK:
             _MODEL_STATE = "error"
