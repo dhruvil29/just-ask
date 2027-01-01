@@ -29,8 +29,13 @@ if command -v apt-get >/dev/null 2>&1; then
       MISSING_PKGS+=("$pkg")
     fi
   done
-  if ! python3 -c "import gi; gi.require_version('Atspi', '2.0')" >/dev/null 2>&1; then
-    MISSING_PKGS+=("python3-gi" "gir1.2-atspi-2.0")
+  SYS_PY="/usr/bin/python3"
+  [ -x "$SYS_PY" ] || SYS_PY="python3"
+  if ! "$SYS_PY" -c "import gi; gi.require_version('Atspi', '2.0'); gi.require_version('Gtk', '3.0'); import cairo" >/dev/null 2>&1; then
+    MISSING_PKGS+=("python3-gi" "python3-gi-cairo" "gir1.2-atspi-2.0" "gir1.2-gtk-3.0")
+  fi
+  if [ -n "${WAYLAND_DISPLAY:-}" ] && ! "$SYS_PY" -c "import gi; gi.require_version('GtkLayerShell', '0.1')" >/dev/null 2>&1; then
+    MISSING_PKGS+=("gir1.2-gtklayershell-0.1")
   fi
   if ! python3 -m venv --help >/dev/null 2>&1; then
     MISSING_PKGS+=("python3-venv" "python3-pip")
@@ -129,16 +134,51 @@ fi
 chmod +x "$INSTALL_BIN_DIR/just-ask"
 echo "  -> Installed binary at: $INSTALL_BIN_DIR/just-ask"
 
-# 3. Set up privacy-locked local multilingual ASR server & AT-SPI2 helper
-echo "[3/4] Setting up local multilingual ASR server & AT-SPI2 Wayland bridge..."
+# 3. Set up privacy-locked local multilingual ASR server, AT-SPI2 helper & Native Desktop App
+echo "[3/4] Setting up local ASR server, AT-SPI2 bridge & Native Desktop App..."
+ICON_DIR="${HOME}/.local/share/icons/hicolor/scalable/apps"
+DESKTOP_DIR="${HOME}/.local/share/applications"
+mkdir -p "$ICON_DIR" "$DESKTOP_DIR"
+
 if [ -n "$ROOT_DIR" ] && [ -f "$ROOT_DIR/scripts/local_asr_server.py" ]; then
   cp "$ROOT_DIR/scripts/local_asr_server.py" "$APP_DIR/local_asr_server.py"
   [ -f "$ROOT_DIR/scripts/linux_atspi.py" ] && cp "$ROOT_DIR/scripts/linux_atspi.py" "$APP_DIR/linux_atspi.py"
+  [ -f "$ROOT_DIR/apps/just_ask_gui.py" ] && cp "$ROOT_DIR/apps/just_ask_gui.py" "$APP_DIR/just_ask_gui.py"
+  [ -f "$ROOT_DIR/apps/ai_cursor_overlay.py" ] && cp "$ROOT_DIR/apps/ai_cursor_overlay.py" "$APP_DIR/ai_cursor_overlay.py"
+  [ -f "$ROOT_DIR/apps/just-ask-icon.svg" ] && cp "$ROOT_DIR/apps/just-ask-icon.svg" "$APP_DIR/just-ask-icon.svg"
 else
   curl -fsSL "https://raw.githubusercontent.com/dhruvil29/just-ask/main/scripts/local_asr_server.py" -o "$APP_DIR/local_asr_server.py"
   curl -fsSL "https://raw.githubusercontent.com/dhruvil29/just-ask/main/scripts/linux_atspi.py" -o "$APP_DIR/linux_atspi.py"
+  curl -fsSL "https://raw.githubusercontent.com/dhruvil29/just-ask/main/apps/just_ask_gui.py" -o "$APP_DIR/just_ask_gui.py"
+  curl -fsSL "https://raw.githubusercontent.com/dhruvil29/just-ask/main/apps/ai_cursor_overlay.py" -o "$APP_DIR/ai_cursor_overlay.py"
+  curl -fsSL "https://raw.githubusercontent.com/dhruvil29/just-ask/main/apps/just-ask-icon.svg" -o "$APP_DIR/just-ask-icon.svg"
 fi
-chmod +x "$APP_DIR/local_asr_server.py" "$APP_DIR/linux_atspi.py"
+chmod +x "$APP_DIR/local_asr_server.py" "$APP_DIR/linux_atspi.py" "$APP_DIR/just_ask_gui.py" "$APP_DIR/ai_cursor_overlay.py"
+[ -f "$APP_DIR/just-ask-icon.svg" ] && cp "$APP_DIR/just-ask-icon.svg" "$ICON_DIR/just-ask.svg"
+
+# Create desktop launcher wrapper + Applications Menu entry (Terminal=false!)
+cat > "$INSTALL_BIN_DIR/just-ask-app" <<EOF
+#!/usr/bin/env bash
+PY="/usr/bin/python3"
+[ -x "\$PY" ] || PY="python3"
+exec "\$PY" "${APP_DIR}/just_ask_gui.py" "\$@"
+EOF
+chmod +x "$INSTALL_BIN_DIR/just-ask-app"
+
+cat > "$DESKTOP_DIR/just-ask.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Just Ask
+GenericName=Voice & Vision Desktop Agent
+Comment=Free multilingual hands-free desktop AI with custom colored AI cursor
+Exec=${INSTALL_BIN_DIR}/just-ask-app
+Icon=${ICON_DIR}/just-ask.svg
+Terminal=false
+Categories=Utility;Accessibility;AudioVideo;
+Keywords=voice;ai;assistant;automation;hindi;gujarati;punjabi;
+StartupNotify=true
+EOF
+command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1 || true
 
 if [ ! -d "$APP_DIR/asr-venv" ]; then
   python3 -m venv "$APP_DIR/asr-venv"
@@ -194,10 +234,7 @@ echo ""
 "$INSTALL_BIN_DIR/just-ask" setup
 echo ""
 echo "============================================================"
-echo "  SUCCESS! Just Ask is installed on your Linux laptop!"
-echo "  Run these next:"
-echo "    export PATH=\"\$HOME/.local/bin:\$PATH\""
-echo "    curl -s http://127.0.0.1:8178/health; echo"
-echo "    just-ask doctor && just-ask bench"
-echo "    just-ask voice --mode drive --lang auto"
+echo "  SUCCESS! Just Ask Desktop App is installed!"
+echo "  Open 'Just Ask' directly from your Applications Menu"
+echo "  (no terminal needed!) or run: just-ask-app"
 echo "============================================================"

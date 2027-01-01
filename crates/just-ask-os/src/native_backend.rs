@@ -18,6 +18,7 @@ use just_ask_core::json::JsonValue;
 use just_ask_core::ui_graph::{ElementRole, Rect, ToggleState, UiElement, UiGraph};
 
 use crate::backend::{ActionResult, OsBackend, PermissionStatus};
+use crate::cursor_hud::emit_cursor_event;
 use crate::native::probe_host_permissions;
 
 pub struct NativeOsBackend {
@@ -40,6 +41,83 @@ impl NativeOsBackend {
             frame_seq: 0,
             last_graph: None,
             last_raw_png_uri: None,
+        }
+    }
+
+    /// Broadcasts exact coordinates, target bounds, and action label to the colored AI Cursor Overlay.
+    pub fn emit_cursor_for_action(&self, action: &Action) {
+        match action {
+            Action::Move { x, y } => emit_cursor_event("move", *x, *y, 0, 0, "AI Move"),
+            Action::Click { x, y, right } => {
+                emit_cursor_event("click", *x, *y, 0, 0, if *right { "AI Right-Click" } else { "AI Click" });
+            }
+            Action::DoubleClick { x, y } => emit_cursor_event("click", *x, *y, 0, 0, "AI Double-Click"),
+            Action::Drag { from_x, from_y, to_x, to_y } => {
+                emit_cursor_event("move", *from_x, *from_y, 0, 0, "AI Drag Start");
+                emit_cursor_event("click", *to_x, *to_y, 0, 0, "AI Drag Drop");
+            }
+            Action::ElPress { id } => {
+                if let Some(el) = self.last_graph.as_ref().and_then(|g| g.find_by_id(*id)) {
+                    let (cx, cy) = el.bounds.center();
+                    emit_cursor_event("click", cx, cy, el.bounds.w, el.bounds.h, &format!("Clicking {}", el.effective_name()));
+                } else {
+                    emit_cursor_event("click", -1, -1, 0, 0, &format!("Clicking #{id}"));
+                }
+            }
+            Action::ElNamedPress { name } => {
+                if let Some((el, _)) = self.last_graph.as_ref().and_then(|g| g.resolve_target(name, None)) {
+                    let (cx, cy) = el.bounds.center();
+                    emit_cursor_event("click", cx, cy, el.bounds.w, el.bounds.h, &format!("Clicking {name}"));
+                } else {
+                    emit_cursor_event("click", -1, -1, 0, 0, &format!("Clicking {name}"));
+                }
+            }
+            Action::ElFocus { id } => {
+                if let Some(el) = self.last_graph.as_ref().and_then(|g| g.find_by_id(*id)) {
+                    let (cx, cy) = el.bounds.center();
+                    emit_cursor_event("focus", cx, cy, el.bounds.w, el.bounds.h, &format!("Focusing {}", el.effective_name()));
+                }
+            }
+            Action::ElType { id, .. } => {
+                if let Some(el) = self.last_graph.as_ref().and_then(|g| g.find_by_id(*id)) {
+                    let (cx, cy) = el.bounds.center();
+                    emit_cursor_event("type", cx, cy, el.bounds.w, el.bounds.h, &format!("Typing into {}", el.effective_name()));
+                } else {
+                    emit_cursor_event("type", -1, -1, 0, 0, "AI Typing");
+                }
+            }
+            Action::ElToggle { id, desired } => {
+                let lbl = if *desired { "Turning ON" } else { "Turning OFF" };
+                if let Some(el) = self.last_graph.as_ref().and_then(|g| g.find_by_id(*id)) {
+                    let (cx, cy) = el.bounds.center();
+                    emit_cursor_event("click", cx, cy, el.bounds.w, el.bounds.h, &format!("{lbl} {}", el.effective_name()));
+                }
+            }
+            Action::Scroll { direction, .. } => {
+                let d = match direction {
+                    ScrollDirection::Up => "Scrolling Up",
+                    ScrollDirection::Down => "Scrolling Down",
+                    ScrollDirection::Left => "Scrolling Left",
+                    ScrollDirection::Right => "Scrolling Right",
+                };
+                emit_cursor_event("scroll", -1, -1, 0, 0, d);
+            }
+            Action::TypeText { .. } => emit_cursor_event("type", -1, -1, 0, 0, "AI Typing"),
+            Action::PressKey { combo } => emit_cursor_event("action", -1, -1, 0, 0, &format!("Key {combo}")),
+            Action::OpenTarget { target } => emit_cursor_event("action", -1, -1, 0, 0, &format!("Opening {target}")),
+            Action::QuitApp { app } => emit_cursor_event("action", -1, -1, 0, 0, &format!("Closing {app}")),
+            Action::PointEl { id, label } => {
+                if let Some(el) = self.last_graph.as_ref().and_then(|g| g.find_by_id(*id)) {
+                    let (cx, cy) = el.bounds.center();
+                    emit_cursor_event("guide", cx, cy, el.bounds.w, el.bounds.h, label);
+                } else {
+                    emit_cursor_event("guide", -1, -1, 0, 0, label);
+                }
+            }
+            Action::Circle { x, y, radius, label } => {
+                emit_cursor_event("guide", *x, *y, *radius * 2, *radius * 2, label);
+            }
+            _ => {}
         }
     }
 
@@ -105,7 +183,12 @@ impl NativeOsBackend {
 
     fn linux_atspi_snapshot(&self) -> Option<UiGraph> {
         let helper = Self::locate_atspi_helper()?;
-        let out = Command::new("python3")
+        let py = if std::path::Path::new("/usr/bin/python3").is_file() {
+            "/usr/bin/python3"
+        } else {
+            "python3"
+        };
+        let out = Command::new(py)
             .arg(&helper)
             .arg("snapshot")
             .output()
@@ -486,7 +569,12 @@ impl OsBackend for NativeOsBackend {
             //    through PrivacyShield pixel blackout, TileDiffer, and Vision PNG encoding!
             if let Some(helper) = Self::locate_atspi_helper() {
                 let tmp_ppm = std::env::temp_dir().join(format!("just-ask-cap-{}.ppm", std::process::id()));
-                let ok = Command::new("python3")
+                let py = if std::path::Path::new("/usr/bin/python3").is_file() {
+                    "/usr/bin/python3"
+                } else {
+                    "python3"
+                };
+                let ok = Command::new(py)
                     .arg(&helper)
                     .arg("screenshot_ppm")
                     .arg(&tmp_ppm)
@@ -572,6 +660,7 @@ impl OsBackend for NativeOsBackend {
         if self.last_graph.is_none() {
             self.last_graph = Some(self.snapshot_ui_graph());
         }
+        self.emit_cursor_for_action(action);
         match self.platform {
             Platform::Linux => self.linux_execute(action),
             Platform::MacOS => self.macos_execute(action),

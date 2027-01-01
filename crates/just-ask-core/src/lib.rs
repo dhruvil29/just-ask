@@ -3,6 +3,7 @@ pub mod frame;
 pub mod json;
 pub mod memory;
 pub mod png;
+pub mod settings;
 pub mod sha256;
 pub mod ui_graph;
 
@@ -210,5 +211,18 @@ raw=zlib.decompress(idat); assert len(raw)==360*(640*3+1)",
         let uri = super::png::frame_to_data_uri(&fb, 320);
         assert!(uri.starts_with("data:image/png;base64,"));
         assert!(uri.len() > 120);
+    }
+
+    #[test]
+    fn user_settings_roundtrip_json() {
+        let mut s = super::settings::UserSettings::default();
+        s.cursor_color = "#FF2E93".into();
+        s.cursor_style = "crosshair".into();
+        s.cursor_size = 44;
+        s.language = "gu".into();
+        s.wake_word = true;
+        let raw = s.to_json_string();
+        let parsed = super::settings::UserSettings::from_json_str(&raw).expect("valid settings json");
+        assert_eq!(parsed, s);
     }
 }

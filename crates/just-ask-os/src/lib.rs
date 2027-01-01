@@ -1,4 +1,5 @@
 pub mod backend;
+pub mod cursor_hud;
 pub mod native;
 pub mod native_backend;
 pub mod sim;
