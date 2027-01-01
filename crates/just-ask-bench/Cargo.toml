@@ -1,0 +1,13 @@
+[package]
+name = "just-ask-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+just-ask-core = { path = "../just-ask-core" }
+just-ask-voice = { path = "../just-ask-voice" }
+just-ask-safety = { path = "../just-ask-safety" }
+just-ask-os = { path = "../just-ask-os" }
+just-ask-brain = { path = "../just-ask-brain" }
+just-ask-telemetry = { path = "../just-ask-telemetry" }

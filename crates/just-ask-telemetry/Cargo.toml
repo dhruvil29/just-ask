@@ -1,0 +1,10 @@
+[package]
+name = "just-ask-telemetry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+just-ask-core = { path = "../just-ask-core" }
+just-ask-safety = { path = "../just-ask-safety" }
+just-ask-os = { path = "../just-ask-os" }

@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/just-ask-core",
+    "crates/just-ask-voice",
+    "crates/just-ask-safety",
+    "crates/just-ask-os",
+    "crates/just-ask-brain",
+    "crates/just-ask-telemetry",
+    "crates/just-ask-bench",
+    "crates/just-ask-cli",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

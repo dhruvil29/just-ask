@@ -1,0 +1,5 @@
+/target/
+*.jsonl
+*.sqlite
+*.wav
+.DS_Store
